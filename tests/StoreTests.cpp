@@ -897,3 +897,25 @@ TEST_CASE(StoreQueueWriteMetaRunsInOrder)
     CHECK(loaded.has_value() && loaded->levels.size() == 2);
     CHECK(f.store.HasTile(k));
 }
+
+TEST_CASE(WebpOpaqueEncodeAndBufferPool)
+{
+    const std::vector<uint8_t> src = GradientTile(32, 32);
+    std::vector<uint8_t> encRgba, encOpaque;
+    CHECK(WebpCodec::Encode(src.data(), 32, 32, 82, encRgba, false));
+    CHECK(WebpCodec::Encode(src.data(), 32, 32, 82, encOpaque, true));
+    std::vector<uint8_t> dec;
+    int w = 0, h = 0;
+    CHECK(WebpCodec::Decode(encOpaque, dec, w, h));
+    CHECK(w == 32 && h == 32 && dec.size() == src.size());
+    for (size_t i = 3; i < dec.size(); i += 4) {
+        CHECK(dec[i] == 255);
+    }
+
+    Fixture f(L"pool");
+    std::vector<uint8_t> buf = f.store.AcquireWriteBuffer(16 * 16 * 4);
+    std::copy_n(GradientTile(16, 16).begin(), 16 * 16 * 4, buf.begin());
+    CHECK(f.store.QueueWrite(Key("City", 0, 0, 0, 0), std::move(buf), 16, 16, true));
+    f.store.Flush();
+    CHECK(f.store.HasTile(Key("City", 0, 0, 0, 0)));
+}

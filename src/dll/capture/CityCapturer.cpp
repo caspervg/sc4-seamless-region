@@ -1362,7 +1362,8 @@ bool CityCapturer::StepWaitStore_()
         }
         if (outgoing_.size() != pixels * 4) {
             // A refused write leaves outgoing_ intact, so this runs once per tile.
-            outgoing_.resize(pixels * 4);
+            outgoing_ = ctx_.tileStore ? ctx_.tileStore->AcquireWriteBuffer(pixels * 4)
+                                       : std::vector<uint8_t>(pixels * 4);
             CaptureMath::CropRgba(blockA_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_, outgoing_.data());
             if (kind == TileKind::TwoPass) {
                 ++tilesTwoPass_;
@@ -1392,7 +1393,8 @@ bool CityCapturer::StepWaitStore_()
         outgoingKey_.ty = tile.ty;
         outgoingKey_.transport = level.transport;
         lastStoreTry_ = Clock::now();
-        if (!ctx_.tileStore->QueueWrite(outgoingKey_, std::move(outgoing_), tileSize_, tileSize_)) {
+        if (!ctx_.tileStore->QueueWrite(outgoingKey_, std::move(outgoing_), tileSize_, tileSize_,
+                                        kind == TileKind::Opaque)) {
             if (!waiting_) {
                 waiting_ = true;
                 waitStart_ = Clock::now();
