@@ -34,38 +34,24 @@ namespace
     constexpr size_t kDefaultTileBytes = 512 * 512 * 4;
     constexpr int kMaxUploadAttempts = 3;
 
-    // Worker thread. rgba keeps its storage between tiles, so decoding allocates nothing in
-    // steady state.
+    // Worker thread. Decodes directly to premultiplied RGBA (bilinear filtering needs premultiplied
+    // colours, or the colours under transparent pixels bleed into edges). rgba keeps its storage
+    // between tiles, so decoding allocates nothing in steady state.
     bool DecodeTile(const std::span<const uint8_t> data, std::vector<uint8_t>& rgba, int& w, int& h)
     {
         if (rgba.size() < kDefaultTileBytes) {
             rgba.resize(kDefaultTileBytes);
         }
-        if (WebpCodec::DecodeInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h)) {
+        if (WebpCodec::DecodePremulInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h)) {
             return true;
         }
-        // DecodeInto sets w and h when the buffer is too small. Grow it once and try again.
+        // DecodePremulInto sets w and h when the buffer is too small. Grow it once and try again.
         if (w <= 0 || h <= 0 || w > kMaxTileEdge || h > kMaxTileEdge ||
             static_cast<size_t>(w) * h * 4 <= rgba.size()) {
             return false;
         }
         rgba.resize(static_cast<size_t>(w) * h * 4);
-        return WebpCodec::DecodeInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h);
-    }
-
-    // Bilinear filtering (zoom 5) needs premultiplied colours, or the colours that the
-    // encoder left under transparent pixels bleed into the edges.
-    void PremultiplyAlpha(uint8_t* rgba, const size_t pixels)
-    {
-        for (uint8_t* p = rgba; p != rgba + pixels * 4; p += 4) {
-            const uint32_t a = p[3];
-            if (a == 255) {
-                continue;
-            }
-            p[0] = static_cast<uint8_t>((p[0] * a + 127) / 255);
-            p[1] = static_cast<uint8_t>((p[1] * a + 127) / 255);
-            p[2] = static_cast<uint8_t>((p[2] * a + 127) / 255);
-        }
+        return WebpCodec::DecodePremulInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h);
     }
 
     bool IsPowerOfTwo(const int v) { return v > 0 && (v & (v - 1)) == 0; }
@@ -240,9 +226,6 @@ void TileCache::WorkerMain_()
             ok = ctx_.tileStore->ReadTile(request.key, fileBytes) &&
                  DecodeTile(std::span<const uint8_t>(fileBytes), rgba, w, h) && w > 0 && h > 0 &&
                  w <= kMaxTileEdge && h <= kMaxTileEdge && rgba.size() >= static_cast<size_t>(w) * h * 4;
-            if (ok) {
-                PremultiplyAlpha(rgba.data(), static_cast<size_t>(w) * h);
-            }
         }
         catch (const std::exception&) {
             ok = false;
