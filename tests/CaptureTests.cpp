@@ -38,6 +38,21 @@ TEST_CASE(CaptureConvertSwapsRedAndBlueAndHonorsTheStride)
     CaptureMath::ConvertBgraToRgba(src.data(), 12, 2, 2, dst.data());
     const std::vector<uint8_t> expected{3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255};
     CHECK(dst == expected);
+
+    // 5 x 1 pixels: exercises the 4-pixel SSE2 loop and the 1-pixel tail.
+    std::vector<uint8_t> wideSrc(5 * 4), wideDst(5 * 4, 0), wideExp(5 * 4);
+    for (int i = 0; i < 5; ++i) {
+        wideSrc[i * 4 + 0] = static_cast<uint8_t>(10 + i);      // B
+        wideSrc[i * 4 + 1] = static_cast<uint8_t>(50 + i);      // G
+        wideSrc[i * 4 + 2] = static_cast<uint8_t>(100 + i);     // R
+        wideSrc[i * 4 + 3] = static_cast<uint8_t>(i * 17);      // X
+        wideExp[i * 4 + 0] = static_cast<uint8_t>(100 + i);     // R
+        wideExp[i * 4 + 1] = static_cast<uint8_t>(50 + i);      // G
+        wideExp[i * 4 + 2] = static_cast<uint8_t>(10 + i);      // B
+        wideExp[i * 4 + 3] = 255;                               // A
+    }
+    CaptureMath::ConvertBgraToRgba(wideSrc.data(), 20, 5, 1, wideDst.data());
+    CHECK(wideDst == wideExp);
 }
 
 TEST_CASE(CaptureBlitPlacesAPartInsideTheTile)
@@ -61,6 +76,23 @@ TEST_CASE(CaptureCountKeyPixelsIsExact)
     Put(image, 2, 255, 0, 255, 0);  // alpha is ignored
     Put(image, 3, 0, 0, 0);
     CHECK(CaptureMath::CountKeyPixels(image.data(), 4, Rgb{255, 0, 255}) == 2);
+    CHECK(!CaptureMath::IsAllKeyPixels(image.data(), 4, Rgb{255, 0, 255}));
+    // All key pixels across SIMD and scalar tail (7 pixels).
+    std::vector<uint8_t> allKey(7 * 4);
+    for (size_t i = 0; i < 7; ++i) {
+        Put(allKey, i, 255, 0, 255, static_cast<int>(i * 30));
+    }
+    CHECK(CaptureMath::CountKeyPixels(allKey.data(), 7, Rgb{255, 0, 255}) == 7);
+    CHECK(CaptureMath::IsAllKeyPixels(allKey.data(), 7, Rgb{255, 0, 255}));
+    CHECK(CaptureMath::ClassifyKeyPixelsIn(allKey.data(), 7, 0, 0, 7, 1, Rgb{255, 0, 255}) == CaptureMath::KeyMix::All);
+    CHECK(CaptureMath::HasAnyKeyPixelIn(allKey.data(), 7, 0, 0, 7, 1, Rgb{255, 0, 255}));
+    Put(allKey, 6, 10, 20, 30);
+    CHECK(!CaptureMath::IsAllKeyPixels(allKey.data(), 7, Rgb{255, 0, 255}));
+    CHECK(CaptureMath::ClassifyKeyPixelsIn(allKey.data(), 7, 0, 0, 7, 1, Rgb{255, 0, 255}) ==
+          CaptureMath::KeyMix::Mixed);
+    CHECK(CaptureMath::ClassifyKeyPixelsIn(allKey.data(), 7, 6, 0, 1, 1, Rgb{255, 0, 255}) ==
+          CaptureMath::KeyMix::None);
+    CHECK(!CaptureMath::HasAnyKeyPixelIn(allKey.data(), 7, 6, 0, 1, 1, Rgb{255, 0, 255}));
 }
 
 TEST_CASE(CaptureKeyContrastPicksTheStrongestChannel)
