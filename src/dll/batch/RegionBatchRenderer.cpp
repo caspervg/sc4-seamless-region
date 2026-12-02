@@ -242,7 +242,7 @@ void RegionBatchRenderer::OnCityShutdown()
     // The pause ends here while the city and its clock still exist.
     pause_.reset();
     cityReady_ = false;
-    if (running_ && phase_ != Phase::Switching && phase_ != Phase::Return) {
+    if (running_ && phase_ != Phase::Switching && phase_ != Phase::Closing && phase_ != Phase::Return) {
         // Not our switch: the player went to the region view, quit or switched city.
         Interrupt_("The city closed while the region render ran. You can continue it in the region view or in a "
                    "city of this region.");
@@ -459,6 +459,7 @@ bool RegionBatchRenderer::Step_()
     }
     switch (phase_) {
     case Phase::Next: Next_(); break;
+    case Phase::Closing: StepClosing_(); break;
     case Phase::Switching:
     case Phase::Return: StepSwitch_(); break;
     case Phase::Settle: StepSettle_(); break;
@@ -494,28 +495,39 @@ void RegionBatchRenderer::Next_()
         }
         current_ = BatchQueue::ToEntry(*city);
         run_.pending.front() = current_;
-        const int attempt = BatchQueue::BeginAttempt(run_, current_.key);
-        SaveRun_();
         cityStart_ = Clock::now();
         phaseStart_ = cityStart_;
 
         const CityInfo* open = ctx_.region->Current();
         if (open && open->key == current_.key && cityReady_) {
+            const int attempt = BatchQueue::BeginAttempt(run_, current_.key);
+            SaveRun_();
             Log_(std::format("Rendering '{}' (attempt {})", current_.name, attempt));
             phase_ = Phase::Settle;
             settleTicks_ = 0;
             return;
         }
         // Every city load leaves the 32 bit game with less address space (a run crashed in
-        // LoadCity after 43 cities with about 1.7 GB free in pieces). Stop while the run can
-        // still go on after a restart of the game: it stays in batch.json.
+        // LoadCity after 43 cities with about 1.7 GB free in pieces). If a city is still open
+        // (e.g. a very large city taking >1 GB), close it to the region view first and re-check
+        // before deciding whether to stop.
         const AddressSpace room = FreeAddressSpace();
         if (room.totalMB < kMinFreeMB || room.largestMB < kMinLargestFreeMB) {
+            if (GameAccess::City()) {
+                if (ctx_.switcher->RequestRegionView(openedByBatch_, SaveOnLeave_())) {
+                    Log_(std::format("Closing the open city to free address space ({} MB free, largest piece {} MB)",
+                                     room.totalMB, room.largestMB));
+                    phase_ = Phase::Closing;
+                    return;
+                }
+            }
             Interrupt_(std::format("The game has {} MB of address space left (largest piece {} MB), too little to "
                                    "load another city safely. Restart the game and continue the region render.",
                                    room.totalMB, room.largestMB));
             return;
         }
+        const int attempt = BatchQueue::BeginAttempt(run_, current_.key);
+        SaveRun_();
         // A city this run opened has no changes of the player: switching without a save loses
         // nothing. The player's own city must be saved, the switcher refuses otherwise.
         if (!Open_(*city)) {
@@ -684,6 +696,24 @@ void RegionBatchRenderer::Arrived_()
     phase_ = Phase::Settle;
     phaseStart_ = Clock::now();
     settleTicks_ = 0;
+}
+
+void RegionBatchRenderer::StepClosing_()
+{
+    if (ctx_.switcher->IsBusy()) {
+        if (Clock::now() - phaseStart_ > kSwitchTimeout) {
+            Interrupt_("The game did not close the city in 5 minutes.");
+        }
+        return;
+    }
+    Restamp_();
+    if (GameAccess::City()) {
+        const std::string error = ctx_.switcher->LastError();
+        Interrupt_("The game could not close the city: " + (error.empty() ? "no reason given." : error));
+        return;
+    }
+    openedByBatch_ = true;
+    phase_ = Phase::Next;
 }
 
 void RegionBatchRenderer::StepRegionView_()
@@ -950,7 +980,7 @@ std::string RegionBatchRenderer::StatusText() const
     if (!running_) {
         return "idle";
     }
-    static constexpr const char* kPhases[] = {"next", "switching", "settling", "rendering", "returning"};
+    static constexpr const char* kPhases[] = {"next", "closing", "switching", "settling", "rendering", "returning"};
     return std::format("running, {} done, {} failed, {} left, '{}' {} {}/{} tiles{}", run_.done.size(),
                        run_.failed.size(), run_.pending.size(), current_.name, kPhases[static_cast<int>(phase_)],
                        captureProgress_.done, captureProgress_.total, cancelRequested_ ? ", stopping" : "");
@@ -1178,6 +1208,7 @@ void RegionBatchRenderer::DrawProgress_()
     }
     switch (phase_) {
     case Phase::Next: ImGui::TextUnformatted("Choosing the next city"); break;
+    case Phase::Closing: ImGui::TextUnformatted("Closing the city to free memory"); break;
     case Phase::Switching:
         ImGui::TextUnformatted(ctx_.switcher->IsBusy() && !GameAccess::City() ? "Opening the city"
                                                                               : "Saving and opening the city");

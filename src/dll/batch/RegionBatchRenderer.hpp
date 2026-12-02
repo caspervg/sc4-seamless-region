@@ -67,6 +67,7 @@ private:
     enum class Phase
     {
         Next,       // pick the next city
+        Closing,    // closing the open city to free address space before checking memory
         Switching,  // a switch to current_ runs, wait for the city
         Settle,     // in current_, a few ticks before the render
         Capture,    // the render of current_ runs
@@ -79,6 +80,7 @@ private:
     bool Step_();
     void Next_();
     void GoBack_();
+    void StepClosing_();
     void StepSwitch_();
     void StepRegionView_();
     void Arrived_();
