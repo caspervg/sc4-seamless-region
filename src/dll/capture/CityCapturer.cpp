@@ -1241,19 +1241,39 @@ bool CityCapturer::StepBlock_()
     }
     // Pass 2 goes to blockB_ first: only its edge tiles go on to blockA_.
     std::vector<uint8_t>& pass = pass_ == 0 ? blockA_ : blockB_;
-    if (reads_.size() == 1) {
+    int subX = 0, subY = 0, subW = read.w, subH = read.h;
+    if (partial_ && pass_ != 0 && reads_.size() == 1) {
+        // Partial passes only modify TwoPass tiles: read back just their bounding box.
+        int x0 = read.w, y0 = read.h, x1 = 0, y1 = 0;
+        for (int i = 0; i < block_.count; ++i) {
+            if (tileKinds_[i] == TileKind::TwoPass) {
+                const CaptureMath::BlockTile& tile = block_.tiles[i];
+                x0 = std::min(x0, tile.x);
+                y0 = std::min(y0, tile.y);
+                x1 = std::max(x1, tile.x + tileSize_);
+                y1 = std::max(y1, tile.y + tileSize_);
+            }
+        }
+        if (x0 < x1 && y0 < y1) {
+            subX = x0;
+            subY = y0;
+            subW = x1 - x0;
+            subH = y1 - y0;
+        }
+    }
+    if (reads_.size() == 1 && subW == read.w && subH == read.h) {
         // The read is the whole block: straight into the block buffer.
         if (!ctx_.snapshotReader->Read(screenX, screenY, read.w, read.h, pass)) {
             return Fail_("The screen could not be read back: " + ctx_.snapshotReader->LastError());
         }
     }
     else {
-        if (!ctx_.snapshotReader->Read(screenX, screenY, read.w, read.h, readBuffer_)) {
+        if (!ctx_.snapshotReader->Read(screenX + subX, screenY + subY, subW, subH, readBuffer_)) {
             return Fail_("The screen could not be read back: " + ctx_.snapshotReader->LastError());
         }
         const int blockW = block_.w * tileSize_;
         pass.resize(static_cast<size_t>(blockW) * block_.h * tileSize_ * 4);
-        CaptureMath::BlitRgba(readBuffer_.data(), read.w, read.h, pass.data(), blockW, read.x, read.y);
+        CaptureMath::BlitRgba(readBuffer_.data(), subW, subH, pass.data(), blockW, read.x + subX, read.y + subY);
     }
     timing_.readMs += MsSince(readStart);
     shakeTicks_ = 0;
