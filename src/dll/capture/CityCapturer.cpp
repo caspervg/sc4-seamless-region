@@ -666,7 +666,11 @@ bool CityCapturer::Tick_()
             return false;
         }
         // A step that only waits (models, a screen shake, the store) gives the game its tick.
-        if (testTile_ || (framesDrawn_ == frames && phase_ == before) || MsSince(start) >= kTickBudgetMs) {
+        // Also yield after a zoom/rotation change (LevelBegin -> LevelWait) and once its models
+        // finish loading (LevelWait -> Block), so the game's main loop processes the model
+        // loader and view updates before the first block of the level is drawn.
+        if (testTile_ || (framesDrawn_ == frames && phase_ == before) || phase_ == Phase::LevelWait ||
+            (before == Phase::LevelWait && phase_ == Phase::Block) || MsSince(start) >= kTickBudgetMs) {
             return true;
         }
     }
