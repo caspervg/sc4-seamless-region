@@ -7,7 +7,8 @@
 
 namespace WebpCodec
 {
-    bool Encode(const uint8_t* rgba, const int w, const int h, const int quality, std::vector<uint8_t>& out)
+    bool Encode(const uint8_t* rgba, const int w, const int h, const int quality, std::vector<uint8_t>& out,
+                const bool opaque)
     {
         out.clear();
         if (!rgba || w <= 0 || h <= 0 || w > kMaxDimension || h > kMaxDimension) {
@@ -20,7 +21,7 @@ namespace WebpCodec
         }
         config.quality = static_cast<float>(std::clamp(quality, 0, 100));
         config.method = 3;
-        config.alpha_compression = 1;
+        config.alpha_compression = opaque ? 0 : 1;
         config.alpha_quality = 100;
         config.exact = 0;
         if (!WebPValidateConfig(&config)) {
@@ -31,10 +32,12 @@ namespace WebpCodec
         if (!WebPPictureInit(&picture)) {
             return false;
         }
-        picture.use_argb = 0;  // lossy, so YUVA planes
+        picture.use_argb = 0;  // lossy, so YUVA/YUV planes
         picture.width = w;
         picture.height = h;
-        if (!WebPPictureImportRGBA(&picture, rgba, w * 4)) {
+        const int imported =
+            opaque ? WebPPictureImportRGBX(&picture, rgba, w * 4) : WebPPictureImportRGBA(&picture, rgba, w * 4);
+        if (!imported) {
             WebPPictureFree(&picture);
             return false;
         }

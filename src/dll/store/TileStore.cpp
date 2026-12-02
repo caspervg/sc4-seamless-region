@@ -632,6 +632,7 @@ void TileStore::StopWorker()
         running_ = false;
         stop_ = false;
         queue_.clear();
+        bufferPool_.clear();
         boundedCount_ = 0;
     }
     ReportCounters();
@@ -910,7 +911,22 @@ bool TileStore::Enqueue(Job&& job, const bool bounded)
     return true;
 }
 
-bool TileStore::QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, const int w, const int h)
+std::vector<uint8_t> TileStore::AcquireWriteBuffer(const size_t bytes)
+{
+    std::vector<uint8_t> buffer;
+    {
+        std::lock_guard lock(queueMutex_);
+        if (!bufferPool_.empty()) {
+            buffer = std::move(bufferPool_.back());
+            bufferPool_.pop_back();
+        }
+    }
+    buffer.resize(bytes);
+    return buffer;
+}
+
+bool TileStore::QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, const int w, const int h,
+                           const bool opaque)
 {
     bool valid = false;
     PackKey(key, valid);
@@ -930,6 +946,7 @@ bool TileStore::QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, cons
     job.rgba = std::move(rgba);
     job.w = w;
     job.h = h;
+    job.opaque = opaque;
     if (!Enqueue(std::move(job), true)) {
         // Enqueue leaves the job untouched on refusal: give the pixels back to the caller.
         rgba = std::move(job.rgba);
@@ -980,6 +997,7 @@ void TileStore::Flush()
     {
         std::unique_lock lock(queueMutex_);
         idleCv_.wait(lock, [this] { return queue_.empty() && active_ == 0; });
+        bufferPool_.clear();  // release recycled buffers while idle in a 32-bit process
     }
     ReportCounters();
 }
@@ -1043,9 +1061,16 @@ void TileStore::WorkerMain()
                 LOG_WARN("Store: a worker job failed: {}", e.what());
             }
         }
+        std::vector<uint8_t> recycle;
+        if (job.type == Job::Type::Write && job.rgba.capacity() <= 4u * 1024 * 1024) {
+            recycle = std::move(job.rgba);
+        }
         job.rgba = {};
 
         lock.lock();
+        if (!recycle.empty() && !stop_ && bufferPool_.size() < kQueueCapacity) {
+            bufferPool_.push_back(std::move(recycle));
+        }
         if (job.type == Job::Type::Write) {
             --boundedCount_;
         }
@@ -1092,7 +1117,7 @@ void TileStore::ProcessWrite(Job& job, std::vector<uint8_t>& encoded)
         ++generation_;
     };
 
-    if (IsFullyTransparent(job.rgba)) {
+    if (!job.opaque && IsFullyTransparent(job.rgba)) {
         std::error_code ec;
         fs::remove(file, ec);  // an older render of this tile must not stay
         updateIndex(std::nullopt);
@@ -1101,7 +1126,7 @@ void TileStore::ProcessWrite(Job& job, std::vector<uint8_t>& encoded)
     }
 
     const int quality = ctx_.settings ? ctx_.settings->webpQuality : kDefaultQuality;
-    bool ok = WebpCodec::Encode(job.rgba.data(), job.w, job.h, quality, encoded);
+    bool ok = WebpCodec::Encode(job.rgba.data(), job.w, job.h, quality, encoded, job.opaque);
     if (ok) {
         const fs::path parent = file.parent_path();
         const std::wstring parentKey = parent.native();

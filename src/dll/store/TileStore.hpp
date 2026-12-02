@@ -201,9 +201,13 @@ public:
     // Reads the encoded WebP bytes of a tile for WebpCodec::DecodeInto. False when absent.
     // Reuses the capacity of bytes.
     [[nodiscard]] bool ReadTile(const TileKey& key, std::vector<uint8_t>& bytes) const;
+    // Takes a recycled RGBA buffer from the pool (or allocates one) sized to `bytes`.
+    // Pass it into QueueWrite; workers return it to the pool after encoding.
+    [[nodiscard]] std::vector<uint8_t> AcquireWriteBuffer(size_t bytes);
     // Encodes and writes on the encode worker. Never blocks. Returns false when the queue is
     // full, the store has no region directory, or rgba is not w * h * 4 bytes.
-    bool QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, int w, int h);
+    // opaque: caller guarantees all alpha bytes are 255.
+    bool QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, int w, int h, bool opaque = false);
     // Writes meta.json atomically (temporary file, then rename).
     bool WriteMeta(const std::string& cityKey, const CityRenderMeta& meta);
     // Queues a meta.json write on the worker in queue order (after prior tile writes, before
@@ -255,6 +259,7 @@ private:
         CityRenderMeta meta;  // WriteMeta
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
+        bool opaque = false;
     };
 
     struct CityIndex
@@ -294,6 +299,7 @@ private:
     std::condition_variable workCv_;
     std::condition_variable idleCv_;
     std::deque<Job> queue_;
+    std::vector<std::vector<uint8_t>> bufferPool_;
     size_t boundedCount_ = 0;
     int active_ = 0;          // jobs the workers process now
     bool exclusive_ = false;  // a delete or scan runs: no other job may run beside it
