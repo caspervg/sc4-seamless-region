@@ -31,4 +31,7 @@ namespace WebpCodec
     // Returns false when data is bad or capacityBytes is smaller than w * h * 4 (w and h then
     // tell the needed size).
     bool DecodeInto(std::span<const uint8_t> data, uint8_t* rgba, int capacityBytes, int& w, int& h);
+
+    // Same as DecodeInto, outputting premultiplied RGBA (libwebp MODE_rgbA) directly.
+    bool DecodePremulInto(std::span<const uint8_t> data, uint8_t* rgba, int capacityBytes, int& w, int& h);
 }

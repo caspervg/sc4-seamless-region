@@ -75,6 +75,29 @@ namespace WebpCodec
         return WebPDecodeRGBAInto(data.data(), data.size(), rgba, needed, w * 4) != nullptr;
     }
 
+    bool DecodePremulInto(const std::span<const uint8_t> data, uint8_t* rgba, const int capacityBytes, int& w, int& h)
+    {
+        if (!GetSize(data, w, h)) {
+            return false;
+        }
+        const size_t needed = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        if (!rgba || capacityBytes < 0 || static_cast<size_t>(capacityBytes) < needed) {
+            return false;
+        }
+        WebPDecoderConfig config;
+        if (!WebPInitDecoderConfig(&config)) {
+            return false;
+        }
+        config.output.colorspace = MODE_rgbA;
+        config.output.u.RGBA.rgba = rgba;
+        config.output.u.RGBA.stride = w * 4;
+        config.output.u.RGBA.size = needed;
+        config.output.is_external_memory = 1;
+        const VP8StatusCode status = WebPDecode(data.data(), data.size(), &config);
+        WebPFreeDecBuffer(&config.output);
+        return status == VP8_STATUS_OK;
+    }
+
     bool Decode(const std::span<const uint8_t> data, std::vector<uint8_t>& rgba, int& w, int& h)
     {
         rgba.clear();

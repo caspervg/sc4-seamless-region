@@ -919,3 +919,34 @@ TEST_CASE(WebpOpaqueEncodeAndBufferPool)
     f.store.Flush();
     CHECK(f.store.HasTile(Key("City", 0, 0, 0, 0)));
 }
+
+TEST_CASE(WebpDecodePremulIntoPremultipliesAlpha)
+{
+    constexpr int w = 16, h = 16;
+    std::vector<uint8_t> src(w * h * 4, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &src[(y * w + x) * 4];
+            p[0] = 200;
+            p[1] = 100;
+            p[2] = 50;
+            p[3] = x < 5 ? 0 : (x < 10 ? 128 : 255);
+        }
+    }
+    std::vector<uint8_t> encoded;
+    CHECK(WebpCodec::Encode(src.data(), w, h, 95, encoded));
+    std::vector<uint8_t> out(w * h * 4, 0x77);
+    int dw = 0, dh = 0;
+    CHECK(WebpCodec::DecodePremulInto(encoded, out.data(), static_cast<int>(out.size()), dw, dh));
+    CHECK(dw == w && dh == h);
+    // Transparent pixel -> premultiplied to (0, 0, 0, 0).
+    CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+    // Semi-transparent pixel (x = 7, y = 8) -> roughly halved.
+    const size_t mid = (8 * w + 7) * 4;
+    CHECK_NEAR(out[mid + 3], 128, 2);
+    CHECK_NEAR(out[mid + 0], 100, 10);
+    // Opaque pixel (x = 13, y = 8) -> unchanged.
+    const size_t solid = (8 * w + 13) * 4;
+    CHECK(out[solid + 3] == 255);
+    CHECK_NEAR(out[solid + 0], 200, 10);
+}
