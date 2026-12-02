@@ -133,7 +133,7 @@ bool SnapshotReader::Read(const int x, const int y, const int w, const int h, st
     // the asked size. A real read of the game is never pure black: the clear color is a key
     // color and terrain is never exactly 0, 0, 0.
     const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-    if (CaptureMath::CountKeyPixels(rgba.data(), pixels, CaptureMath::Rgb{0, 0, 0}) == pixels) {
+    if (CaptureMath::IsAllKeyPixels(rgba.data(), pixels, CaptureMath::Rgb{0, 0, 0})) {
         return Fail_("The graphics driver gave a black picture (a failed read).");
     }
 

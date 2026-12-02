@@ -1268,13 +1268,14 @@ bool CityCapturer::BlockRead_()
 {
     const int blockW = block_.w * tileSize_;
     if (pass_ == 0) {
-        const size_t pixels = static_cast<size_t>(tileSize_) * tileSize_;
         int edgeTiles = 0;
         for (int i = 0; i < block_.count; ++i) {
             const CaptureMath::BlockTile& tile = block_.tiles[i];
-            const size_t keys =
-                CaptureMath::CountKeyPixelsIn(blockA_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_, keyA_);
-            tileKinds_[i] = keys == pixels ? TileKind::Empty : keys == 0 ? TileKind::Opaque : TileKind::TwoPass;
+            const CaptureMath::KeyMix mix =
+                CaptureMath::ClassifyKeyPixelsIn(blockA_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_, keyA_);
+            tileKinds_[i] = mix == CaptureMath::KeyMix::All    ? TileKind::Empty
+                            : mix == CaptureMath::KeyMix::None ? TileKind::Opaque
+                                                               : TileKind::TwoPass;
             edgeTiles += tileKinds_[i] == TileKind::TwoPass ? 1 : 0;
         }
         if (edgeTiles > 0) {
@@ -1317,8 +1318,8 @@ bool CityCapturer::BlockRead_()
             for (int i = 0; i < block_.count; ++i) {
                 const CaptureMath::BlockTile& tile = block_.tiles[i];
                 if (tileKinds_[i] == TileKind::TwoPass &&
-                    CaptureMath::CountKeyPixelsIn(blockB_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_,
-                                                  keyB_) == 0) {
+                    !CaptureMath::HasAnyKeyPixelIn(blockB_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_,
+                                                   keyB_)) {
                     if (!partialOffLogged_) {
                         partialOffLogged_ = true;
                         LOG_INFO("Capture: a partial redraw kept the first key color at tile ({}, {}). Whole "

@@ -7,10 +7,18 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#define SC4SR_HAS_SSE2 1
+#else
+#define SC4SR_HAS_SSE2 0
+#endif
 
 #include "view/ViewMath.hpp"
 
@@ -49,10 +57,25 @@ namespace CaptureMath
     // The source alpha byte is not trusted: back buffers often have no alpha channel.
     inline void ConvertBgraToRgba(const uint8_t* src, const size_t srcStride, const int w, const int h, uint8_t* dst)
     {
+#if SC4SR_HAS_SSE2
+        const __m128i maskRB = _mm_set1_epi32(0x00FF00FF);
+        const __m128i maskG = _mm_set1_epi32(0x0000FF00);
+        const __m128i alphaFF = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+#endif
         for (int y = 0; y < h; ++y) {
             const uint8_t* s = src + srcStride * static_cast<size_t>(y);
-            const uint8_t* const end = s + static_cast<size_t>(w) * 4;
-            for (; s != end; s += 4, dst += 4) {
+            int x = 0;
+#if SC4SR_HAS_SSE2
+            for (; x + 4 <= w; x += 4, s += 16, dst += 16) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+                const __m128i rb = _mm_and_si128(v, maskRB);
+                const __m128i g = _mm_and_si128(v, maskG);
+                const __m128i swapped = _mm_or_si128(_mm_slli_epi32(rb, 16), _mm_srli_epi32(rb, 16));
+                const __m128i out = _mm_or_si128(swapped, _mm_or_si128(g, alphaFF));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), out);
+            }
+#endif
+            for (; x < w; ++x, s += 4, dst += 4) {
                 dst[0] = s[2];
                 dst[1] = s[1];
                 dst[2] = s[0];
@@ -71,15 +94,142 @@ namespace CaptureMath
         }
     }
 
+    [[nodiscard]] inline uint32_t PackRgb(const Rgb key)
+    {
+        return static_cast<uint32_t>(key.r) | (static_cast<uint32_t>(key.g) << 8) |
+               (static_cast<uint32_t>(key.b) << 16);
+    }
+
+    [[nodiscard]] inline uint32_t LoadRgb24(const uint8_t* p)
+    {
+        uint32_t v = 0;
+        std::memcpy(&v, p, 4);
+        return v & 0x00FFFFFFu;
+    }
+
     // How many of the pixelCount RGBA pixels have exactly the color key.
     [[nodiscard]] inline size_t CountKeyPixels(const uint8_t* rgba, const size_t pixelCount, const Rgb key)
     {
         size_t count = 0;
-        const uint8_t* const end = rgba + pixelCount * 4;
-        for (const uint8_t* p = rgba; p != end; p += 4) {
-            count += static_cast<size_t>(p[0] == key.r && p[1] == key.g && p[2] == key.b);
+        const uint32_t target = PackRgb(key);
+        size_t i = 0;
+#if SC4SR_HAS_SSE2
+        const __m128i mask = _mm_set1_epi32(0x00FFFFFF);
+        const __m128i keyVec = _mm_set1_epi32(static_cast<int>(target));
+        for (; i + 4 <= pixelCount; i += 4) {
+            const __m128i v = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rgba + i * 4)), mask);
+            const int eq = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, keyVec)));
+            count += static_cast<size_t>(std::popcount(static_cast<unsigned>(eq)));
+        }
+#endif
+        for (; i < pixelCount; ++i) {
+            count += static_cast<size_t>(LoadRgb24(rgba + i * 4) == target);
         }
         return count;
+    }
+
+    // True when every pixel in the buffer has exactly the color key. Early-outs on the first mismatch.
+    [[nodiscard]] inline bool IsAllKeyPixels(const uint8_t* rgba, const size_t pixelCount, const Rgb key)
+    {
+        const uint32_t target = PackRgb(key);
+        size_t i = 0;
+#if SC4SR_HAS_SSE2
+        const __m128i mask = _mm_set1_epi32(0x00FFFFFF);
+        const __m128i keyVec = _mm_set1_epi32(static_cast<int>(target));
+        for (; i + 4 <= pixelCount; i += 4) {
+            const __m128i v = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rgba + i * 4)), mask);
+            if (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, keyVec))) != 0xF) {
+                return false;
+            }
+        }
+#endif
+        for (; i < pixelCount; ++i) {
+            if (LoadRgb24(rgba + i * 4) != target) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    enum class KeyMix : uint8_t
+    {
+        None,
+        Mixed,
+        All,
+    };
+
+    // Classifies the w * h rectangle at (x, y) as having no key pixels, all key pixels, or a mix.
+    // Early-outs as soon as both a key pixel and a non-key pixel are found.
+    [[nodiscard]] inline KeyMix ClassifyKeyPixelsIn(const uint8_t* rgba, const int width, const int x, const int y,
+                                                    const int w, const int h, const Rgb key)
+    {
+        const uint32_t target = PackRgb(key);
+        bool hasKey = false;
+        bool hasNonKey = false;
+#if SC4SR_HAS_SSE2
+        const __m128i mask = _mm_set1_epi32(0x00FFFFFF);
+        const __m128i keyVec = _mm_set1_epi32(static_cast<int>(target));
+#endif
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* p = rgba + (static_cast<size_t>(y + row) * width + x) * 4;
+            int col = 0;
+#if SC4SR_HAS_SSE2
+            for (; col + 4 <= w; col += 4, p += 16) {
+                const __m128i v = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), mask);
+                const int eq = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, keyVec)));
+                if (eq != 0) {
+                    hasKey = true;
+                }
+                if (eq != 0xF) {
+                    hasNonKey = true;
+                }
+                if (hasKey && hasNonKey) {
+                    return KeyMix::Mixed;
+                }
+            }
+#endif
+            for (; col < w; ++col, p += 4) {
+                if (LoadRgb24(p) == target) {
+                    hasKey = true;
+                }
+                else {
+                    hasNonKey = true;
+                }
+                if (hasKey && hasNonKey) {
+                    return KeyMix::Mixed;
+                }
+            }
+        }
+        return hasKey ? KeyMix::All : KeyMix::None;
+    }
+
+    // True when at least one pixel in the w * h rectangle at (x, y) has the color key.
+    [[nodiscard]] inline bool HasAnyKeyPixelIn(const uint8_t* rgba, const int width, const int x, const int y,
+                                               const int w, const int h, const Rgb key)
+    {
+        const uint32_t target = PackRgb(key);
+#if SC4SR_HAS_SSE2
+        const __m128i mask = _mm_set1_epi32(0x00FFFFFF);
+        const __m128i keyVec = _mm_set1_epi32(static_cast<int>(target));
+#endif
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* p = rgba + (static_cast<size_t>(y + row) * width + x) * 4;
+            int col = 0;
+#if SC4SR_HAS_SSE2
+            for (; col + 4 <= w; col += 4, p += 16) {
+                const __m128i v = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), mask);
+                if (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, keyVec))) != 0) {
+                    return true;
+                }
+            }
+#endif
+            for (; col < w; ++col, p += 4) {
+                if (LoadRgb24(p) == target) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // The color channel (0 = r, 1 = g, 2 = b) where the two key colors differ most, and that
@@ -127,16 +277,20 @@ namespace CaptureMath
         const int span = std::abs(contrast);
         const std::array<int, 3> key{keyA.r, keyA.g, keyA.b};
         const std::array<int, 3> keyDifference{keyB.r - keyA.r, keyB.g - keyA.g, keyB.b - keyA.b};
+        const uint32_t keyA24 = PackRgb(keyA);
+        const uint32_t keyB24 = PackRgb(keyB);
         // The fraction of the background on channel c agrees with follow / span.
+        // All products are bounded by 255 * 255 * 100 = 6.5M and fit in 32-bit int.
         const auto agrees = [&](const uint8_t* pa, const uint8_t* pb, const int follow) {
             for (int c = 0; c < 3; ++c) {
                 const int dc = keyDifference[c];
-                if (c == channel || std::abs(dc) < kMinKeyContrast / 2) {
+                const int absDc = std::abs(dc);
+                if (c == channel || absDc < kMinKeyContrast / 2) {
                     continue;
                 }
-                const int64_t followC = static_cast<int64_t>(pb[c] - pa[c]) * (dc > 0 ? 1 : -1);
-                const int64_t off = std::abs(followC * span - static_cast<int64_t>(follow) * std::abs(dc));
-                if (off * 100 > static_cast<int64_t>(kFollowTolerancePercent) * span * std::abs(dc)) {
+                const int followC = (pb[c] - pa[c]) * (dc > 0 ? 1 : -1);
+                const int off = std::abs(followC * span - follow * absDc);
+                if (off * 100 > kFollowTolerancePercent * span * absDc) {
                     return false;
                 }
             }
@@ -146,6 +300,16 @@ namespace CaptureMath
         size_t visible = 0;
         const uint8_t* const end = a + pixelCount * 4;
         for (; a != end; a += 4, b += 4) {
+            const uint32_t pa = LoadRgb24(a);
+            const uint32_t pb = LoadRgb24(b);
+            if (pa == pb) {
+                ++visible;  // identical in both passes: opaque
+                continue;
+            }
+            if (pa == keyA24 && pb == keyB24) {
+                a[0] = a[1] = a[2] = a[3] = 0;  // exact background key in both passes
+                continue;
+            }
             // How far the pixel follows the clear color, 0..span.
             const int follow = (b[channel] - a[channel]) * sign;
             if (follow <= slack || !agrees(a, b, follow)) {
