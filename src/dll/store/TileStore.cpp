@@ -866,6 +866,33 @@ bool TileStore::HasTile(const TileKey& key) const
     return it != index_.end() && it->second.tiles.contains(packed);
 }
 
+void TileStore::TilePresence(const std::string& cityKey, const int rotation, const int zoom, const int tilesX,
+                             const int tilesY, std::vector<uint8_t>& out, const bool transport) const
+{
+    if (tilesX <= 0 || tilesY <= 0 || rotation < 0 || rotation > 3 || zoom < 0 || zoom > 7) {
+        out.clear();
+        return;
+    }
+    out.assign(static_cast<size_t>(tilesX) * static_cast<size_t>(tilesY), 0);
+    EnsureIndexed(cityKey);
+    std::shared_lock lock(mutex_);
+    if (rendersDir_.empty()) {
+        return;
+    }
+    const auto it = index_.find(cityKey);
+    if (it == index_.end()) {
+        return;
+    }
+    const auto& tiles = it->second.tiles;
+    for (int ty = 0; ty < tilesY; ++ty) {
+        for (int tx = 0; tx < tilesX; ++tx) {
+            if (tiles.contains(Pack(rotation, zoom, tx, ty, transport))) {
+                out[static_cast<size_t>(ty) * tilesX + tx] = 1;
+            }
+        }
+    }
+}
+
 bool TileStore::ReadTile(const TileKey& key, std::vector<uint8_t>& bytes) const
 {
     bytes.clear();

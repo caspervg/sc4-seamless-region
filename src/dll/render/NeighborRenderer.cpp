@@ -337,7 +337,7 @@ void NeighborRenderer::Rebuild_()
     LOG_INFO("Neighbors: {} of {} founded neighbor cities have a render", neighbors_.size(), founded);
 }
 
-bool NeighborRenderer::Place_(const Neighbor& neighbor, const CameraFrame& frame,
+bool NeighborRenderer::Place_(const Neighbor& neighbor, const CameraFrame& frame, const cS3DVector2& baseCanvas,
                               NeighborMath::LevelPlacement& placement, const CityRenderMeta::Level*& level,
                               const bool standIn) const
 {
@@ -352,7 +352,6 @@ bool NeighborRenderer::Place_(const Neighbor& neighbor, const CameraFrame& frame
     level = standIn ? &neighbor.standIn[slot] : &neighbor.levels[slot];
     const double scale = levelScale * frame.magnification;
     const cS3DVector2 neighborCanvas = frame.projection.WorldToCanvas(neighbor.originOffset);
-    const cS3DVector2 baseCanvas = frame.projection.WorldToCanvas(frame.baseCorner);
     placement = NeighborMath::PlaceLevel(neighborCanvas.fX, neighborCanvas.fY, level->originX, level->originY,
                                          neighbor.tileSize, scale, baseCanvas.fX, baseCanvas.fY,
                                          static_cast<double>(baseCanvas.fX) + frame.canvasToScreen.fX,
@@ -427,7 +426,7 @@ void NeighborRenderer::OnTileReady_(const TileKey& key)
     ready_.push_back(key);
 }
 
-void NeighborRenderer::MarkReadyTile_(const TileKey& key, const CameraFrame& frame)
+void NeighborRenderer::MarkReadyTile_(const TileKey& key, const CameraFrame& frame, const cS3DVector2& baseCanvas)
 {
     if (key.rotation != frame.rotation) {
         return;
@@ -439,7 +438,7 @@ void NeighborRenderer::MarkReadyTile_(const TileKey& key, const CameraFrame& fra
         }
         NeighborMath::LevelPlacement placement;
         const CityRenderMeta::Level* level = nullptr;
-        if (Place_(neighbor, frame, placement, level) && level->zoom == key.zoom) {
+        if (Place_(neighbor, frame, baseCanvas, placement, level) && level->zoom == key.zoom) {
             const NeighborMath::ScreenRect rect = NeighborMath::TileScreenRect(placement, key.tx, key.ty);
             if (rect.right > 0 && rect.bottom > 0 && rect.left < frame.viewportWidth &&
                 rect.top < frame.viewportHeight) {
@@ -454,8 +453,10 @@ void NeighborRenderer::FlushDirty_()
 {
     if (!ready_.empty()) {
         if (ShouldDraw_() && ctx_.cameraReader->Update()) {
+            const CameraFrame& frame = ctx_.cameraReader->Frame();
+            const cS3DVector2 baseCanvas = frame.projection.WorldToCanvas(frame.baseCorner);
             for (const TileKey& key : ready_) {
-                MarkReadyTile_(key, ctx_.cameraReader->Frame());
+                MarkReadyTile_(key, frame, baseCanvas);
             }
         }
         else if (ShouldDraw_()) {
@@ -610,9 +611,11 @@ void NeighborRenderer::DrawGroup_(const bool front)
     const double nearClip = GameAccess::ReadField<float>(camera, GameAddresses::S3DCamera::kNear);
     const double farClip = GameAccess::ReadField<float>(camera, GameAddresses::S3DCamera::kFar);
     const ScreenPlane plane(frame, nearClip + (farClip - nearClip) * kDepthFraction);
+    const cS3DVector2 baseCanvas = frame.projection.WorldToCanvas(frame.baseCorner);
 
     TileStore* store = ctx_.tileStore;
     TileCache* cache = ctx_.tileCache;
+    const uint32_t storeGen = store->Generation();
     // Tiles drawn 1:1 stay crisp. Tiles drawn larger (zoom 4 at zoom 5) are filtered.
     bool linear = false;
     SavedState saved;
@@ -637,30 +640,24 @@ void NeighborRenderer::DrawGroup_(const bool front)
 
     // Where a tile is still loading: the tiles of the stand-in level already in the cache,
     // scaled and filtered. The tile's ready callback redraws the spot with the tile itself.
-    auto drawStandIn = [&](Neighbor& neighbor, const double x0, const double y0, const double x1, const double y1) {
-        NeighborMath::LevelPlacement alt;
-        const CityRenderMeta::Level* altLevel = nullptr;
-        if (!Place_(neighbor, frame, alt, altLevel, true) || alt.tilePixels <= 0.0) {
-            return;
-        }
+    auto drawStandIn = [&](Neighbor& neighbor, const NeighborMath::LevelPlacement& alt,
+                           const CityRenderMeta::Level& altLevel, const double x0, const double y0, const double x1,
+                           const double y1) {
         auto range = [&](const double a, const double b, const double origin, const int count, int& first, int& last) {
             first = std::clamp(static_cast<int>(std::floor((a - origin) / alt.tilePixels)), 0, count);
             last = std::clamp(static_cast<int>(std::ceil((b - origin) / alt.tilePixels)), 0, count);
         };
         int ax0, ax1, ay0, ay1;
-        range(x0, x1, alt.originX, altLevel->tilesX, ax0, ax1);
-        range(y0, y1, alt.originY, altLevel->tilesY, ay0, ay1);
+        range(x0, x1, alt.originX, altLevel.tilesX, ax0, ax1);
+        range(y0, y1, alt.originY, altLevel.tilesY, ay0, ay1);
         TileKey& key = neighbor.standInKey;
         key.rotation = frame.rotation;
-        key.zoom = altLevel->zoom;
+        key.zoom = altLevel.zoom;
         bool filtered = false;
         for (int ay = ay0; ay < ay1; ++ay) {
             for (int ax = ax0; ax < ax1; ++ax) {
                 key.tx = ax;
                 key.ty = ay;
-                if (!store->HasTile(key)) {
-                    continue;
-                }
                 const TileTexture* texture = cache->Peek(key);
                 const uint32_t driverTexture = texture ? cache->DriverTexture(*texture) : 0;
                 if (driverTexture == 0) {
@@ -706,7 +703,7 @@ void NeighborRenderer::DrawGroup_(const bool front)
         key.zoom = neighbor.key.zoom;
         key.tx = neighbor.key.tx;
         key.ty = neighbor.key.ty;
-        const TileTexture* texture = store->HasTile(key) ? cache->Peek(key) : nullptr;
+        const TileTexture* texture = cache->Peek(key);
         const uint32_t driverTexture = texture ? cache->DriverTexture(*texture) : 0;
         if (driverTexture == 0) {
             return false;
@@ -729,13 +726,13 @@ void NeighborRenderer::DrawGroup_(const bool front)
         NeighborMath::LevelPlacement placement;
         const CityRenderMeta::Level* level = nullptr;
         int tx0, ty0, tx1, ty1;
-        if (!Place_(neighbor, frame, placement, level) ||
+        if (!Place_(neighbor, frame, baseCanvas, placement, level) ||
             !NeighborMath::VisibleTiles(placement, level->tilesX, level->tilesY, frame.viewportWidth,
                                         frame.viewportHeight, tx0, ty0, tx1, ty1)) {
             continue;
         }
+        const int slot = frame.rotation * ViewMath::kZoomCount + frame.zoomIndex;
         {
-            const int slot = frame.rotation * ViewMath::kZoomCount + frame.zoomIndex;
             const std::string& viewKey = neighbor.keys[neighbor.slotKey[slot]];
             if (neighbor.key.cityKey != viewKey) {
                 neighbor.key.cityKey = viewKey;  // reuses the string's storage
@@ -745,6 +742,13 @@ void NeighborRenderer::DrawGroup_(const bool front)
                 neighbor.previousKey.cityKey = neighbor.previousKeys[slot];
             }
         }
+        if (neighbor.tilePresentGen[slot] != storeGen ||
+            neighbor.tilePresent[slot].size() != static_cast<size_t>(level->tilesX) * level->tilesY) {
+            store->TilePresence(neighbor.key.cityKey, frame.rotation, level->zoom, level->tilesX, level->tilesY,
+                                neighbor.tilePresent[slot]);
+            neighbor.tilePresentGen[slot] = storeGen;
+        }
+        const std::vector<uint8_t>& present = neighbor.tilePresent[slot];
         neighbor.key.rotation = frame.rotation;
         neighbor.key.zoom = level->zoom;
         const bool neighborLinear = placement.tilePixels != static_cast<double>(neighbor.tileSize);
@@ -753,15 +757,20 @@ void NeighborRenderer::DrawGroup_(const bool front)
             ctx_.draw->SetTexFiltering(context, filter, filter, 0);
         }
         linear = neighborLinear;
+        bool standInChecked = false;
+        bool standInAvailable = false;
+        NeighborMath::LevelPlacement altPlacement;
+        const CityRenderMeta::Level* altLevel = nullptr;
         for (int ty = ty0; ty < ty1; ++ty) {
             const double y0 = NeighborMath::TileEdge(placement.originY, placement.tilePixels, ty);
             const double y1 = NeighborMath::TileEdge(placement.originY, placement.tilePixels, ty + 1);
+            const size_t rowBase = static_cast<size_t>(ty) * level->tilesX;
             for (int tx = tx0; tx < tx1; ++tx) {
-                neighbor.key.tx = tx;
-                neighbor.key.ty = ty;
-                if (!store->HasTile(neighbor.key)) {
+                if (!present[rowBase + tx]) {
                     continue;  // fully transparent tiles are not stored
                 }
+                neighbor.key.tx = tx;
+                neighbor.key.ty = ty;
                 ++neighbor.visibleTiles;
                 const double x0 = NeighborMath::TileEdge(placement.originX, placement.tilePixels, tx);
                 const double x1 = NeighborMath::TileEdge(placement.originX, placement.tilePixels, tx + 1);
@@ -778,7 +787,14 @@ void NeighborRenderer::DrawGroup_(const bool front)
                     ctx_.draw->DrawPrims(context, Drv::kPrimTriangles, Drv::kVertexFormatPositionColorUV, 6, quad);
                 }
                 else if (!drawPrevious(neighbor, x0, y0, x1, y1)) {
-                    drawStandIn(neighbor, x0, y0, x1, y1);
+                    if (!standInChecked) {
+                        standInChecked = true;
+                        standInAvailable =
+                            Place_(neighbor, frame, baseCanvas, altPlacement, altLevel, true) && altPlacement.tilePixels > 0.0;
+                    }
+                    if (standInAvailable) {
+                        drawStandIn(neighbor, altPlacement, *altLevel, x0, y0, x1, y1);
+                    }
                 }
                 if (outlineTiles_) {
                     if (outline_.size() + 24 > kOutlineBatch) {
