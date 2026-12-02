@@ -160,25 +160,36 @@ namespace NeighborMath
         return origin + std::floor(t * tilePixels + 0.5);
     }
 
+    // The tiles that overlap the rectangle [left, right) x [top, bottom) in screen pixels,
+    // clamped to the level's tile counts. tx1 and ty1 are exclusive. Returns false when none
+    // overlaps.
+    inline bool TilesInRect(const LevelPlacement& p, const int tilesX, const int tilesY, const double left,
+                            const double top, const double right, const double bottom, int& tx0, int& ty0, int& tx1,
+                            int& ty1)
+    {
+        if (p.tilePixels <= 0.0 || right <= left || bottom <= top) {
+            return false;
+        }
+        auto first = [&](const double origin, const double edge, const int count) {
+            return std::clamp(static_cast<int>(std::floor((edge - origin) / p.tilePixels)), 0, count);
+        };
+        auto last = [&](const double origin, const double edge, const int count) {
+            return std::clamp(static_cast<int>(std::ceil((edge - origin) / p.tilePixels)), 0, count);
+        };
+        tx0 = first(p.originX, left, tilesX);
+        ty0 = first(p.originY, top, tilesY);
+        tx1 = last(p.originX, right, tilesX);
+        ty1 = last(p.originY, bottom, tilesY);
+        return tx0 < tx1 && ty0 < ty1;
+    }
+
     // The tiles that overlap the viewport [0, viewWidth) x [0, viewHeight), clamped to the
     // level's tile counts. tx1 and ty1 are exclusive. Returns false when none is visible.
     inline bool VisibleTiles(const LevelPlacement& p, const int tilesX, const int tilesY, const int viewWidth,
                              const int viewHeight, int& tx0, int& ty0, int& tx1, int& ty1)
     {
-        if (p.tilePixels <= 0.0) {
-            return false;
-        }
-        auto first = [&](const double origin, const int count) {
-            return std::clamp(static_cast<int>(std::floor(-origin / p.tilePixels)), 0, count);
-        };
-        auto last = [&](const double origin, const int view, const int count) {
-            return std::clamp(static_cast<int>(std::ceil((view - origin) / p.tilePixels)), 0, count);
-        };
-        tx0 = first(p.originX, tilesX);
-        ty0 = first(p.originY, tilesY);
-        tx1 = last(p.originX, viewWidth, tilesX);
-        ty1 = last(p.originY, viewHeight, tilesY);
-        return tx0 < tx1 && ty0 < ty1;
+        return TilesInRect(p, tilesX, tilesY, 0.0, 0.0, static_cast<double>(viewWidth), static_cast<double>(viewHeight),
+                           tx0, ty0, tx1, ty1);
     }
 
     // ---------------------------------------------------------------------------------------

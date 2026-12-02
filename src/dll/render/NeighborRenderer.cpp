@@ -28,6 +28,12 @@ namespace
     // The built-in DirectX driver drops a draw of more than 2046 vertices.
     constexpr size_t kOutlineBatch = 2040;  // 85 tiles of 24 vertices
 
+    // Prefetch margin around the viewport in screen pixels. Extended further along the scroll
+    // direction so tiles are already decoded and uploaded before a pan strip exposes them.
+    constexpr double kPrefetchBaseMarginPx = 512.0;
+    constexpr double kPrefetchLeadFrames = 4.0;
+    constexpr double kPrefetchMaxLeadPx = 1024.0;
+
     // Tiles lie on a camera-facing plane this far into the depth range, just behind the near
     // plane. Front tiles write that depth, so everything the game draws later is behind them.
     constexpr double kDepthFraction = 0.002;
@@ -150,6 +156,7 @@ void NeighborRenderer::Shutdown()
 void NeighborRenderer::OnCityInit()
 {
     cityActive_ = true;
+    hasLastPrefetch_ = false;
     dirty_.Clear();
     ready_.clear();
     Rebuild_();
@@ -158,6 +165,7 @@ void NeighborRenderer::OnCityInit()
 void NeighborRenderer::OnCityShutdown()
 {
     cityActive_ = false;
+    hasLastPrefetch_ = false;
     dirty_.Clear();
     ready_.clear();
     neighbors_.clear();
@@ -198,6 +206,7 @@ void NeighborRenderer::InvalidateAll()
         return;
     }
     ctx_.tileCache->Clear();
+    hasLastPrefetch_ = false;
     dirty_.Clear();
     ready_.clear();
     if (cityActive_) {
@@ -410,12 +419,23 @@ void NeighborRenderer::Tick_()
         redraw = true;
     }
     if (redraw) {
+        hasLastPrefetch_ = false;
         dirty_.Clear();
-    ready_.clear();
+        ready_.clear();
         RequestFullRedraw_();
         return;
     }
-    FlushDirty_();
+    const bool canDraw = ShouldDraw_();
+    const bool hasCamera = canDraw && ctx_.cameraReader->Update();
+    const CameraFrame* frame = hasCamera ? &ctx_.cameraReader->Frame() : nullptr;
+    cS3DVector2 baseCanvas{};
+    if (frame) {
+        baseCanvas = frame->projection.WorldToCanvas(frame->baseCorner);
+    }
+    FlushDirty_(frame, frame ? &baseCanvas : nullptr);
+    if (frame && frame->magnification >= 1.0f) {
+        Prefetch_(*frame, baseCanvas);
+    }
 }
 
 void NeighborRenderer::OnTileReady_(const TileKey& key)
@@ -449,14 +469,12 @@ void NeighborRenderer::MarkReadyTile_(const TileKey& key, const CameraFrame& fra
     }
 }
 
-void NeighborRenderer::FlushDirty_()
+void NeighborRenderer::FlushDirty_(const CameraFrame* frame, const cS3DVector2* baseCanvas)
 {
     if (!ready_.empty()) {
-        if (ShouldDraw_() && ctx_.cameraReader->Update()) {
-            const CameraFrame& frame = ctx_.cameraReader->Frame();
-            const cS3DVector2 baseCanvas = frame.projection.WorldToCanvas(frame.baseCorner);
+        if (frame && baseCanvas) {
             for (const TileKey& key : ready_) {
-                MarkReadyTile_(key, frame, baseCanvas);
+                MarkReadyTile_(key, *frame, *baseCanvas);
             }
         }
         else if (ShouldDraw_()) {
@@ -489,6 +507,96 @@ void NeighborRenderer::FlushDirty_()
     }
     dirty_.Clear();
     ready_.clear();
+}
+
+void NeighborRenderer::Prefetch_(const CameraFrame& frame, const cS3DVector2& baseCanvas)
+{
+    if (!ViewMath::IsValidZoom(frame.zoomIndex) || !ViewMath::IsValidRotation(frame.rotation)) {
+        return;
+    }
+    double dx = 0.0;
+    double dy = 0.0;
+    if (hasLastPrefetch_ && lastPrefetchZoom_ == frame.zoomIndex && lastPrefetchRotation_ == frame.rotation) {
+        dx = static_cast<double>(frame.canvasToScreen.fX) - static_cast<double>(lastPrefetchOffset_.fX);
+        dy = static_cast<double>(frame.canvasToScreen.fY) - static_cast<double>(lastPrefetchOffset_.fY);
+        if (std::fabs(dx) < 0.5 && std::fabs(dy) < 0.5) {
+            return;  // camera stationary since the last prefetch
+        }
+    }
+    hasLastPrefetch_ = true;
+    lastPrefetchZoom_ = frame.zoomIndex;
+    lastPrefetchRotation_ = frame.rotation;
+    lastPrefetchOffset_ = frame.canvasToScreen;
+
+    // When scrolling right, the world shifts left on screen (dx < 0), so new tiles enter on the
+    // right edge. Extend the margin on each leading edge proportional to the pan step.
+    const double leadLeft = dx > 1.0 ? std::min(dx * kPrefetchLeadFrames, kPrefetchMaxLeadPx) : 0.0;
+    const double leadRight = dx < -1.0 ? std::min(-dx * kPrefetchLeadFrames, kPrefetchMaxLeadPx) : 0.0;
+    const double leadTop = dy > 1.0 ? std::min(dy * kPrefetchLeadFrames, kPrefetchMaxLeadPx) : 0.0;
+    const double leadBottom = dy < -1.0 ? std::min(-dy * kPrefetchLeadFrames, kPrefetchMaxLeadPx) : 0.0;
+
+    const double rectLeft = -(kPrefetchBaseMarginPx + leadLeft);
+    const double rectTop = -(kPrefetchBaseMarginPx + leadTop);
+    const double rectRight = static_cast<double>(frame.viewportWidth) + kPrefetchBaseMarginPx + leadRight;
+    const double rectBottom = static_cast<double>(frame.viewportHeight) + kPrefetchBaseMarginPx + leadBottom;
+
+    TileStore* store = ctx_.tileStore;
+    TileCache* cache = ctx_.tileCache;
+    const uint32_t storeGen = store->Generation();
+    const int slot = frame.rotation * ViewMath::kZoomCount + frame.zoomIndex;
+    const bool includeFront = ctx_.settings->showFrontNeighbors;
+
+    const std::vector<int>* groups[2] = {&back_[frame.rotation], includeFront ? &front_[frame.rotation] : nullptr};
+    for (const std::vector<int>* group : groups) {
+        if (!group) {
+            continue;
+        }
+        for (const int index : *group) {
+            Neighbor& neighbor = neighbors_[index];
+            NeighborMath::LevelPlacement placement;
+            const CityRenderMeta::Level* level = nullptr;
+            int px0, py0, px1, py1;
+            if (!Place_(neighbor, frame, baseCanvas, placement, level) ||
+                !NeighborMath::TilesInRect(placement, level->tilesX, level->tilesY, rectLeft, rectTop, rectRight,
+                                           rectBottom, px0, py0, px1, py1)) {
+                continue;
+            }
+            const std::string& viewKey = neighbor.keys[neighbor.slotKey[slot]];
+            if (neighbor.key.cityKey != viewKey) {
+                neighbor.key.cityKey = viewKey;
+                neighbor.standInKey.cityKey = viewKey;
+            }
+            if (neighbor.tilePresentGen[slot] != storeGen ||
+                neighbor.tilePresent[slot].size() != static_cast<size_t>(level->tilesX) * level->tilesY) {
+                store->TilePresence(neighbor.key.cityKey, frame.rotation, level->zoom, level->tilesX, level->tilesY,
+                                    neighbor.tilePresent[slot]);
+                neighbor.tilePresentGen[slot] = storeGen;
+            }
+            const std::vector<uint8_t>& present = neighbor.tilePresent[slot];
+            neighbor.key.rotation = frame.rotation;
+            neighbor.key.zoom = level->zoom;
+
+            int vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+            const bool hasVisible = NeighborMath::VisibleTiles(placement, level->tilesX, level->tilesY,
+                                                               frame.viewportWidth, frame.viewportHeight, vx0, vy0,
+                                                               vx1, vy1);
+            for (int ty = py0; ty < py1; ++ty) {
+                const size_t rowBase = static_cast<size_t>(ty) * level->tilesX;
+                const bool visRow = hasVisible && ty >= vy0 && ty < vy1;
+                for (int tx = px0; tx < px1; ++tx) {
+                    if (visRow && tx >= vx0 && tx < vx1) {
+                        continue;  // DrawGroup_ already acquires visible tiles at normal priority
+                    }
+                    if (!present[rowBase + tx]) {
+                        continue;
+                    }
+                    neighbor.key.tx = tx;
+                    neighbor.key.ty = ty;
+                    cache->Prefetch(neighbor.key);
+                }
+            }
+        }
+    }
 }
 
 void NeighborRenderer::BeginState_(const SC4DrawContextHandle context, const bool front, const bool linear,

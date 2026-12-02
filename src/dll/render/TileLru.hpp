@@ -47,14 +47,17 @@ public:
     [[nodiscard]] size_t Bytes() const { return bytes_; }
     [[nodiscard]] size_t Count() const { return entries_.size(); }
 
-    // Returns the entry and marks it as used in the pass `stamp`, or nullptr.
+    // Returns the entry and marks it as used in the pass `stamp` (never lowering lastUsed),
+    // or nullptr.
     [[nodiscard]] Value* Find(const TileKey& key, const uint64_t stamp)
     {
         const auto it = entries_.find(key);
         if (it == entries_.end()) {
             return nullptr;
         }
-        it->second.lastUsed = stamp;
+        if (stamp > it->second.lastUsed) {
+            it->second.lastUsed = stamp;
+        }
         return &it->second.value;
     }
 

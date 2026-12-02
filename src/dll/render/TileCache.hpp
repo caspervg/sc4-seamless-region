@@ -47,6 +47,9 @@ public:
     // Returns a ready texture or nullptr. Queues a decode if missing. Never blocks. The
     // pointer is valid until the next call into the cache.
     const TileTexture* Acquire(const TileKey& key);
+    // Queues a decode for an off-screen tile at lower priority than Acquire (never crowds out
+    // or evicts visible tiles). Never blocks.
+    void Prefetch(const TileKey& key);
     // Game thread. Makes sure the waiting uploads run on the next ImGui frame, within the
     // per-frame budget. The cache calls it itself whenever Acquire queues a tile.
     void PumpUploads();
