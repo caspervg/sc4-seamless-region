@@ -1492,7 +1492,10 @@ void CityCapturer::SampleEdges_(CityRenderMeta::Edges& edges) const
 bool CityCapturer::WriteMeta_(const bool final)
 {
     // Tiles first, then meta.json: a meta.json on disk means the tiles it names are there.
-    ctx_.tileStore->Flush();
+    // Intermediate level transitions queue the write in order instead of stalling on Flush().
+    if (final) {
+        ctx_.tileStore->Flush();
+    }
 
     CityRenderMeta meta;
     meta.cellX = cellX_;
@@ -1551,7 +1554,9 @@ bool CityCapturer::WriteMeta_(const bool final)
         return true;  // the first render of this city, nothing on disk to describe yet
     }
     // Else the times stay 0: a first render that is not complete counts as out of date.
-    if (!ctx_.tileStore->WriteMeta(cityKey_, meta)) {
+    const bool wrote = final ? ctx_.tileStore->WriteMeta(cityKey_, meta)
+                             : ctx_.tileStore->QueueWriteMeta(cityKey_, meta);
+    if (!wrote) {
         return false;
     }
     for (const CityRenderMeta::Level& level : higher) {

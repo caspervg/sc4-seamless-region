@@ -882,3 +882,18 @@ TEST_CASE(StoreTransportLayerFolders)
     f.store.Flush();
     CHECK(!f.store.HasTile(normal) && f.store.HasTile(transport));
 }
+
+TEST_CASE(StoreQueueWriteMetaRunsInOrder)
+{
+    Fixture f(L"queued_meta");
+    const TileKey k = Key("City", 0, 1, 0, 0);
+    CHECK(f.store.QueueWrite(k, GradientTile(16, 16), 16, 16));
+    CityRenderMeta meta = SampleMeta();
+    CHECK(f.store.QueueWriteMeta("City", meta));
+    CHECK(f.store.DeleteLevel("City", 0, 1));
+    CHECK(f.store.QueueWrite(k, GradientTile(16, 16), 16, 16));
+    f.store.Flush();
+    const auto loaded = f.store.LoadMeta("City");
+    CHECK(loaded.has_value() && loaded->levels.size() == 2);
+    CHECK(f.store.HasTile(k));
+}

@@ -655,6 +655,7 @@ void TileStore::SetRegionDirectory(const fs::path& dir)
         index_.clear();
         metaCache_.clear();
         warnedMeta_.clear();
+        createdDirs_.clear();
         scanDone_ = false;
         ++generation_;
     }
@@ -937,6 +938,18 @@ bool TileStore::QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, cons
     return true;
 }
 
+bool TileStore::QueueWriteMeta(const std::string& cityKey, const CityRenderMeta& meta)
+{
+    if (!SafeName(cityKey) || RendersDirectory().empty()) {
+        return false;
+    }
+    Job job;
+    job.type = Job::Type::WriteMeta;
+    job.cityKey = cityKey;
+    job.meta = meta;
+    return Enqueue(std::move(job), false);
+}
+
 bool TileStore::DeleteCity(const std::string& cityKey)
 {
     // "map" and "overlays" are folders of other modules in the same renders folder.
@@ -1008,6 +1021,9 @@ void TileStore::WorkerMain()
             switch (job.type) {
             case Job::Type::Write:
                 ProcessWrite(job, encoded);
+                break;
+            case Job::Type::WriteMeta:
+                WriteMeta(job.cityKey, job.meta);
                 break;
             case Job::Type::DeleteCity:
                 ProcessDelete(job.cityKey);
@@ -1087,9 +1103,23 @@ void TileStore::ProcessWrite(Job& job, std::vector<uint8_t>& encoded)
     const int quality = ctx_.settings ? ctx_.settings->webpQuality : kDefaultQuality;
     bool ok = WebpCodec::Encode(job.rgba.data(), job.w, job.h, quality, encoded);
     if (ok) {
-        // Every time: a delete on another worker may have removed the folder since.
-        std::error_code ec;
-        fs::create_directories(file.parent_path(), ec);
+        const fs::path parent = file.parent_path();
+        const std::wstring parentKey = parent.native();
+        bool dirKnown = false;
+        {
+            std::shared_lock lock(mutex_);
+            dirKnown = createdDirs_.contains(parentKey);
+        }
+        if (!dirKnown) {
+            std::error_code ec;
+            fs::create_directories(parent, ec);
+            if (!ec) {
+                std::unique_lock lock(mutex_);
+                if (renders == rendersDir_) {
+                    createdDirs_.insert(parentKey);
+                }
+            }
+        }
         ok = AtomicWrite(file, encoded.data(), encoded.size());
     }
     if (!ok) {
@@ -1122,6 +1152,7 @@ void TileStore::ProcessDelete(const std::string& cityKey)
         };
         std::erase_if(index_, [&](const auto& entry) { return gone(entry.first); });
         std::erase_if(metaCache_, [&](const auto& entry) { return gone(entry.first); });
+        createdDirs_.clear();
         ++generation_;
     }
     if (ec) {
@@ -1140,9 +1171,11 @@ void TileStore::ProcessDeleteLevel(const TileKey& level)
     }
     EnsureIndexed(level.cityKey);
     std::error_code ec;
-    fs::remove_all(TilePathIn(renders, level).parent_path(), ec);
+    const fs::path levelDir = TilePathIn(renders, level).parent_path();
+    fs::remove_all(levelDir, ec);
     {
         std::unique_lock lock(mutex_);
+        createdDirs_.erase(levelDir.native());
         const auto it = index_.find(level.cityKey);
         if (renders == rendersDir_ && it != index_.end()) {
             // Rotation and zoom are the low five bits of a packed tile key, the layer is its own bit.

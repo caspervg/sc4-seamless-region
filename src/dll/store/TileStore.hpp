@@ -206,6 +206,9 @@ public:
     bool QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, int w, int h);
     // Writes meta.json atomically (temporary file, then rename).
     bool WriteMeta(const std::string& cityKey, const CityRenderMeta& meta);
+    // Queues a meta.json write on the worker in queue order (after prior tile writes, before
+    // later deletes and writes) without blocking the caller.
+    bool QueueWriteMeta(const std::string& cityKey, const CityRenderMeta& meta);
     // Blocks until every queued job is done. Capture end only.
     void Flush();
     [[nodiscard]] std::filesystem::path TilePath(const TileKey& key) const;
@@ -245,10 +248,11 @@ public:
 private:
     struct Job
     {
-        enum class Type : uint8_t { Write, DeleteCity, DeleteLevel, Scan };
+        enum class Type : uint8_t { Write, WriteMeta, DeleteCity, DeleteLevel, Scan };
         Type type = Type::Write;
         TileKey key;          // Write, DeleteLevel (city, rotation, zoom and layer)
-        std::string cityKey;  // DeleteCity
+        std::string cityKey;  // DeleteCity, WriteMeta
+        CityRenderMeta meta;  // WriteMeta
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
     };
@@ -281,6 +285,7 @@ private:
     mutable std::unordered_map<std::string, CityIndex> index_;
     mutable std::unordered_map<std::string, std::optional<CityRenderMeta>> metaCache_;
     mutable std::unordered_set<std::string> warnedMeta_;
+    std::unordered_set<std::wstring> createdDirs_;
     std::atomic<bool> scanDone_{false};
     mutable std::atomic<uint32_t> generation_{0};
 
