@@ -115,7 +115,10 @@ private:
     void OnTileReady_(const TileKey& key);
     // Adds the screen rectangle of a tile that became ready to dirty_.
     void MarkReadyTile_(const TileKey& key, const CameraFrame& frame, const cS3DVector2& baseCanvas);
-    void FlushDirty_();
+    void FlushDirty_(const CameraFrame* frame, const cS3DVector2* baseCanvas);
+    // Prefetches tiles in a margin outside the viewport (extended ahead of the scroll direction)
+    // so pan strips do not bake the background picture into the backing store while tiles load.
+    void Prefetch_(const CameraFrame& frame, const cS3DVector2& baseCanvas);
     void RequestFullRedraw_() const;
 
     ModuleContext ctx_;
@@ -135,6 +138,10 @@ private:
     uint64_t readyLost_ = 0;
     int viewZoom_ = -1;  // zoom and rotation of the last draw: a change drops the old view's queue
     int viewRotation_ = -1;
+    bool hasLastPrefetch_ = false;
+    int lastPrefetchZoom_ = -1;
+    int lastPrefetchRotation_ = -1;
+    cS3DVector2 lastPrefetchOffset_{};  // canvasToScreen of the last Prefetch_
     uint32_t settingsRevision_ = 0;
     uint32_t regionGeneration_ = 0;
     Season season_ = Season::Main;  // of the open city's date, at the last Rebuild_
