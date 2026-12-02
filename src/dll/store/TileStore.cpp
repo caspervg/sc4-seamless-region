@@ -1095,7 +1095,7 @@ void TileStore::WorkerMain()
         job.rgba = {};
 
         lock.lock();
-        if (!recycle.empty() && !stop_ && bufferPool_.size() < kQueueCapacity) {
+        if (!recycle.empty() && !stop_ && bufferPool_.size() < kBufferPoolCapacity) {
             bufferPool_.push_back(std::move(recycle));
         }
         if (job.type == Job::Type::Write) {

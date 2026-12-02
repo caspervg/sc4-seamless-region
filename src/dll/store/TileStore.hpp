@@ -155,6 +155,8 @@ public:
     // capture block (up to 32 tiles, CaptureMath::kMaxBlockPixels) and two more, so
     // the capture does not wait on every block. 1 MB per 512 px tile.
     static constexpr size_t kQueueCapacity = 96;
+    // Recycled RGBA buffers kept between tile writes (16 MB for 512 px tiles).
+    static constexpr size_t kBufferPoolCapacity = 16;
     static constexpr const char* kFolderName = "RegionRenders";
 
     TileStore() = default;
