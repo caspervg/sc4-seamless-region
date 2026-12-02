@@ -198,6 +198,10 @@ public:
     // Cached directory index, no disk hit and no allocation per call once a city is indexed.
     // The first call for a city that the background scan has not reached yet scans that city.
     [[nodiscard]] bool HasTile(const TileKey& key) const;
+    // Fills out (tilesX * tilesY bytes, row-major) with 1 where the tile exists in the index,
+    // under a single shared lock.
+    void TilePresence(const std::string& cityKey, int rotation, int zoom, int tilesX, int tilesY,
+                      std::vector<uint8_t>& out, bool transport = false) const;
     // Reads the encoded WebP bytes of a tile for WebpCodec::DecodeInto. False when absent.
     // Reuses the capacity of bytes.
     [[nodiscard]] bool ReadTile(const TileKey& key, std::vector<uint8_t>& bytes) const;

@@ -83,6 +83,10 @@ private:
         // Empty: none.
         std::array<std::string, kLevelSlots> previousKeys{};
         TileKey previousKey;  // per tile, like key
+        // Per view: cached tile presence from TileStore (tilesX * tilesY, row-major), refreshed
+        // when TileStore::Generation() changes. Avoids per-tile shared_mutex + string map lookups.
+        std::array<std::vector<uint8_t>, kLevelSlots> tilePresent{};
+        std::array<uint32_t, kLevelSlots> tilePresentGen{};
         int visibleTiles = 0;      // last draw, for the panel
         int readyTiles = 0;
     };
@@ -105,11 +109,12 @@ private:
     void EndState_(SC4DrawContextHandle context, const SavedState& saved) const;
     void Rebuild_();
     // standIn: the stand-in level of the view instead of its own.
-    bool Place_(const Neighbor& neighbor, const CameraFrame& frame, NeighborMath::LevelPlacement& placement,
-                const CityRenderMeta::Level*& level, bool standIn = false) const;
+    bool Place_(const Neighbor& neighbor, const CameraFrame& frame, const cS3DVector2& baseCanvas,
+                NeighborMath::LevelPlacement& placement, const CityRenderMeta::Level*& level,
+                bool standIn = false) const;
     void OnTileReady_(const TileKey& key);
     // Adds the screen rectangle of a tile that became ready to dirty_.
-    void MarkReadyTile_(const TileKey& key, const CameraFrame& frame);
+    void MarkReadyTile_(const TileKey& key, const CameraFrame& frame, const cS3DVector2& baseCanvas);
     void FlushDirty_();
     void RequestFullRedraw_() const;
 
