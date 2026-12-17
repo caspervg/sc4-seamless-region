@@ -4,14 +4,13 @@
 //
 // Decodes on up to three worker threads (below normal priority, only while a city is open),
 // uploads on the game thread within the per-frame budget (Settings::uploadTilesPerFrame,
-// Settings::uploadMsPerFrame). Hard memory cap from Settings::tileCacheMB. Tiles that were
-// drawn least recently go first.
+// Settings::uploadMsPerFrame). Hard memory cap from Settings::tileCacheMB, lower when the game
+// has less than 640 MB of address space free. Tiles that were drawn least recently go first.
 //
-// Textures come from cIGZImGuiService::CreateTexture. The service keeps a CPU copy of every
-// texture and creates the driver texture only inside its ImGui frame, so:
-// - one tile costs width * height * 8 bytes (driver texture plus the service's copy), and
-//   that is what counts against the cap,
-// - uploads run inside the ImGui frame. PumpUploads queues that work with QueueRender.
+// Textures come from cIGZImGuiService::CreateTextureNoCopy (API 6), which works only inside the
+// ImGui frame, so uploads run there. PumpUploads queues that work with QueueRender. One tile
+// costs width * height * 4 bytes against the cap. An older service has only CreateTexture, which
+// keeps a CPU copy of every texture: then a tile counts twice.
 // Pixels are stored premultiplied by alpha. Draw with blend (one, 1 - source alpha).
 
 #include <cstddef>

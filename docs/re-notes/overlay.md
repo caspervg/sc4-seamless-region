@@ -58,11 +58,12 @@ Chosen: a `cIGZWorldDrawService` draw callback at the **end of PostStatic**.
   2048 px with a one pixel border copied from the neighbouring pixels (edge pixels repeated
   into the padding). Bilinear filtering at a piece edge then never reads padding, and the
   draw context's default repeat wrap does not matter.
-- Budget: `OverlayMath::kTextureBudgetBytes` = 64 MB, counted as `texW * texH * 4 * 2` per piece
-  (the driver texture and the service's CPU copy, `render.md`). `FitBudget` shrinks the image
-  until the padded pieces fit. Logged once per load.
-- Upload: one piece per ImGui frame through `QueueRender` (`CreateTexture` + `GetTextureID`, the
-  driver texture is only made inside the ImGui frame). The decoded pixels are freed per piece.
+- Budget: `OverlayMath::kTextureBudgetBytes` = 32 MB, counted as `texW * texH * 4` per piece.
+  `FitBudget` shrinks the image until the padded pieces fit. Logged once per load. Until
+  2026-12 the budget was 64 MB counted twice (the service's CPU copy): the same image size.
+- Upload: one piece per ImGui frame through `QueueRender` (`CreateTextureNoCopy`, API 6, which
+  works only inside the ImGui frame and keeps no CPU copy; `CreateTexture` + `GetTextureID` on an
+  older service, which keeps a copy). The decoded pixels are freed per piece.
 - Device reset: a texture handle whose `generation` differs from `GetDeviceGeneration()` is
   stale. The draw callback sees it, and the idle tick decodes the file again (the pixels are not
   kept, to save 32 MB).

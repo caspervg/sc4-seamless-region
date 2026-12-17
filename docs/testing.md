@@ -376,7 +376,7 @@ driver, SCD3D11 and scvk. Panel: Tools, group "Neighbors".
 
 ### Start and city load
 
-1. Log at start: `Tile cache: ready, limit 512 MB` and
+1. Log at start: `Tile cache: ready, limit 256 MB` and
    `Neighbors: draw callbacks registered (back at the start of PreStatic, front at the end of PostStatic)`.
 2. Open a city with rendered neighbors. Log: `Neighbors: N of M founded neighbor cities have a render`.
 3. The neighbors appear around the city once the store has indexed the renders folder (a second or
@@ -953,12 +953,12 @@ example an 8000 x 8000 PNG of a real map), a small one (about 1000 px), a JPG an
 
 ### Start and loading
 
-1. Log at start: `Overlay: ready, texture limit 64 MB`.
+1. Log at start: `Overlay: ready, texture limit 32 MB`.
 2. Open a city. Click "Choose image..." and pick the large PNG. The game keeps running while it
    loads (the panel shows "Loading the image..."). Log, in order:
    `Overlay: loading <path>`,
-   `Overlay: the image is 8000x8000 pixels, made smaller to WxH to fit the 64 MB texture limit`,
-   `Overlay: decoded in N ms, K textures, M MB with the service copy` (M at most 64),
+   `Overlay: the image is 8000x8000 pixels, made smaller to WxH to fit the 32 MB texture limit`,
+   `Overlay: decoded in N ms, K textures, M MB` (M at most 32),
    `Overlay: K textures uploaded`.
 3. The image appears on the ground, as large as the city and centred on it. The panel shows the
    pixel size, the texture count and the memory.

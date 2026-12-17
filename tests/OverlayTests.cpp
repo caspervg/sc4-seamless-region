@@ -43,7 +43,7 @@ TEST_CASE(OverlaySplitSmallImageIsOnePaddedPiece)
     CHECK_NEAR(pieces[0].u0, 1.0 / 1024, 1e-7);
     CHECK_NEAR(pieces[0].u1, 1001.0 / 1024, 1e-7);
     CHECK_NEAR(pieces[0].v1, 601.0 / 1024, 1e-7);
-    CHECK(TextureBytes(pieces) == size_t{1024} * 1024 * 8);
+    CHECK(TextureBytes(pieces) == size_t{1024} * 1024 * 4);
 }
 
 TEST_CASE(OverlaySplitLargeImageCoversEveryPixelOnce)

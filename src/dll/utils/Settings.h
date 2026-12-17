@@ -101,9 +101,9 @@ public:
     // cities close without a save. The game is paused during their render, so nothing is lost,
     // and it is about 3 seconds faster per city. The city the run started in is always saved.
     bool batchSaveCities = false;
-    // GPU tile cache limit in megabytes. A 512 px tile takes 2 MB (with the CPU copy). 96 MB was
-    // too little at 4K: one neighbor can show more tiles than that holds.
-    int tileCacheMB = 512;
+    // Tile cache limit in megabytes. A 512 px tile takes 1 MB (2 MB with an SC4RenderServices
+    // older than API 6). A 4K screen shows up to about 60 tiles, so 256 holds about 4 screens.
+    int tileCacheMB = 256;
     // Texture uploads per frame: at most this many tiles...
     int uploadTilesPerFrame = 16;
     // ...or this many milliseconds, whichever comes first.

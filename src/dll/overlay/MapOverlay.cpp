@@ -469,7 +469,7 @@ void MapOverlay::TakeDecoded_(Decoded&& decoded)
         LOG_INFO("Overlay: the image is {}x{} pixels, made smaller to {}x{} to fit the {} MB texture limit", sourceW_,
                  sourceH_, imageW_, imageH_, OverlayMath::kTextureBudgetBytes / (1024 * 1024));
     }
-    LOG_INFO("Overlay: decoded in {:.0f} ms, {} textures, {:.1f} MB with the service copy", decoded.ms,
+    LOG_INFO("Overlay: decoded in {:.0f} ms, {} textures, {:.1f} MB", decoded.ms,
              pieces_.size(), static_cast<double>(OverlayMath::TextureBytes(pieces_)) / (1024.0 * 1024.0));
     if (!uploadQueued_) {
         uploadQueued_ = ctx_.imgui->QueueRender(&MapOverlay::UploadThunk_, nullptr);
@@ -484,7 +484,7 @@ void MapOverlay::UploadThunk_(void*)
 }
 
 // Inside the ImGui frame: cIGZImGuiService only creates driver textures there. One texture per
-// frame, so a 2048 px upload (16 MB, copied by the service too) never stacks with another.
+// frame, so a 2048 px upload (16 MB) never stacks with another.
 void MapOverlay::UploadInFrame_()
 {
     uploadQueued_ = false;
@@ -496,8 +496,9 @@ void MapOverlay::UploadInFrame_()
     desc.width = static_cast<uint32_t>(p.texW);
     desc.height = static_cast<uint32_t>(p.texH);
     desc.pixels = uploadPixels_[uploadNext_].data();
-    const ImGuiTextureHandle texture = ctx_.imgui->CreateTexture(desc);
-    // GetTextureID makes the driver texture: the real upload.
+    const ImGuiTextureHandle texture = ctx_.imgui->GetApiVersion() >= 6 ? ctx_.imgui->CreateTextureNoCopy(desc)
+                                                                        : ctx_.imgui->CreateTexture(desc);
+    // After CreateTexture, GetTextureID makes the driver texture: the real upload.
     if (texture.id == 0 || ctx_.imgui->GetTextureID(texture) == nullptr) {
         if (texture.id != 0) {
             ctx_.imgui->ReleaseTexture(texture);
@@ -841,7 +842,9 @@ void MapOverlay::DrawPanelSection()
     if (texturesReady_) {
         ImGui::Text("%d x %d pixels, %zu textures, %.1f MB", sourceW_, sourceH_, textures_.size(),
                     static_cast<double>(OverlayMath::TextureBytes(pieces_)) / (1024.0 * 1024.0));
-        Tooltip("The memory counts each texture twice. SC4RenderServices keeps a copy of every texture.");
+        if (ctx_.imgui->GetApiVersion() < 6) {
+            Tooltip("This SC4RenderServices keeps a copy of every texture, so the image takes twice this memory.");
+        }
         if (imageW_ != sourceW_) {
             ImGui::TextDisabled("Shown at %d x %d to stay in the %u MB limit.", imageW_, imageH_,
                                 static_cast<unsigned>(OverlayMath::kTextureBudgetBytes / (1024 * 1024)));

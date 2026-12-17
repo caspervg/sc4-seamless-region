@@ -201,8 +201,10 @@ DirectX driver, SCD3D11 and scvk. Limits found in the service source:
 
 - The driver texture is only created inside the ImGui frame (`inFrame_`). Outside it
   `GetTextureID` returns null for a new texture. So uploads run in a `QueueRender` callback.
-- The service keeps a CPU copy of every texture (`sourceData`). One 512 px tile costs 2 MB,
-  not 1 MB. The cache counts both.
+- `CreateTexture` keeps a CPU copy of every texture (`sourceData`), so one 512 px tile costs
+  2 MB. `CreateTextureNoCopy` (API 6) makes the driver texture at once inside the ImGui frame
+  and keeps no copy: 1 MB. The cache uses it when `GetApiVersion() >= 6` and counts 1 MB, else
+  2 MB.
 - The built-in DirectX driver pads textures that are not a power of two and only the ImGui
   renderer knows the padding. Tiles that are not a power of two are refused (logged once).
 - SCD3D11 gives textures back blank after a device removal without telling anyone (noted in
