@@ -296,6 +296,16 @@ TEST_CASE(VisibleTileRangeCoversExactlyTheViewport)
             }
         }
     }
+
+    // TilesInRect with a negative/expanded prefetch margin around the viewport.
+    {
+        const LevelPlacement q{-512.0, -512.0, 512.0};
+        CHECK(TilesInRect(q, 6, 5, -512.0, -512.0, 1536.0, 1024.0, tx0, ty0, tx1, ty1));
+        CHECK(tx0 == 0 && tx1 == 4 && ty0 == 0 && ty1 == 3);
+        // Degenerate / inverted rectangle yields false.
+        CHECK(!TilesInRect(q, 6, 5, 100.0, 0.0, 100.0, 500.0, tx0, ty0, tx1, ty1));
+        CHECK(!TilesInRect(q, 6, 5, 0.0, 500.0, 500.0, 100.0, tx0, ty0, tx1, ty1));
+    }
 }
 
 TEST_CASE(DirtyRectsMergeTilesThatArriveTogether)
@@ -382,6 +392,10 @@ TEST_CASE(TileLruCountsBytesAndEvictsTheLeastRecentlyDrawn)
     CHECK(evicted.size() == 4 && evicted[2] == 3 && evicted[3] == 4);
     CHECK(!lru.MakeRoom(3 * kMB, 6, onEvict));
     CHECK(evicted.size() == 4 && lru.Count() == 2 && lru.Bytes() == 2 * kMB);
+
+    // Touching an entry with a lower stamp (e.g. prefetch) never lowers its lastUsed stamp.
+    CHECK(lru.Find(Key(1, 0), 2) != nullptr);
+    CHECK(!lru.MakeRoom(3 * kMB, 6, onEvict));  // tile 1 is still protected at pass 6
 
     // A tile larger than the whole budget never fits and evicts nothing.
     CHECK(!lru.MakeRoom(5 * kMB, 100, onEvict));

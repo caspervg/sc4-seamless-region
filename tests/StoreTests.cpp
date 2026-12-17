@@ -882,3 +882,71 @@ TEST_CASE(StoreTransportLayerFolders)
     f.store.Flush();
     CHECK(!f.store.HasTile(normal) && f.store.HasTile(transport));
 }
+
+TEST_CASE(StoreQueueWriteMetaRunsInOrder)
+{
+    Fixture f(L"queued_meta");
+    const TileKey k = Key("City", 0, 1, 0, 0);
+    CHECK(f.store.QueueWrite(k, GradientTile(16, 16), 16, 16));
+    CityRenderMeta meta = SampleMeta();
+    CHECK(f.store.QueueWriteMeta("City", meta));
+    CHECK(f.store.DeleteLevel("City", 0, 1));
+    CHECK(f.store.QueueWrite(k, GradientTile(16, 16), 16, 16));
+    f.store.Flush();
+    const auto loaded = f.store.LoadMeta("City");
+    CHECK(loaded.has_value() && loaded->levels.size() == 2);
+    CHECK(f.store.HasTile(k));
+}
+
+TEST_CASE(WebpOpaqueEncodeAndBufferPool)
+{
+    const std::vector<uint8_t> src = GradientTile(32, 32);
+    std::vector<uint8_t> encRgba, encOpaque;
+    CHECK(WebpCodec::Encode(src.data(), 32, 32, 82, encRgba, false));
+    CHECK(WebpCodec::Encode(src.data(), 32, 32, 82, encOpaque, true));
+    std::vector<uint8_t> dec;
+    int w = 0, h = 0;
+    CHECK(WebpCodec::Decode(encOpaque, dec, w, h));
+    CHECK(w == 32 && h == 32 && dec.size() == src.size());
+    for (size_t i = 3; i < dec.size(); i += 4) {
+        CHECK(dec[i] == 255);
+    }
+
+    Fixture f(L"pool");
+    std::vector<uint8_t> buf = f.store.AcquireWriteBuffer(16 * 16 * 4);
+    std::copy_n(GradientTile(16, 16).begin(), 16 * 16 * 4, buf.begin());
+    CHECK(f.store.QueueWrite(Key("City", 0, 0, 0, 0), std::move(buf), 16, 16, true));
+    f.store.Flush();
+    CHECK(f.store.HasTile(Key("City", 0, 0, 0, 0)));
+}
+
+TEST_CASE(WebpDecodePremulIntoPremultipliesAlpha)
+{
+    constexpr int w = 16, h = 16;
+    std::vector<uint8_t> src(w * h * 4, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &src[(y * w + x) * 4];
+            p[0] = 200;
+            p[1] = 100;
+            p[2] = 50;
+            p[3] = x < 5 ? 0 : (x < 10 ? 128 : 255);
+        }
+    }
+    std::vector<uint8_t> encoded;
+    CHECK(WebpCodec::Encode(src.data(), w, h, 95, encoded));
+    std::vector<uint8_t> out(w * h * 4, 0x77);
+    int dw = 0, dh = 0;
+    CHECK(WebpCodec::DecodePremulInto(encoded, out.data(), static_cast<int>(out.size()), dw, dh));
+    CHECK(dw == w && dh == h);
+    // Transparent pixel -> premultiplied to (0, 0, 0, 0).
+    CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+    // Semi-transparent pixel (x = 7, y = 8) -> roughly halved.
+    const size_t mid = (8 * w + 7) * 4;
+    CHECK_NEAR(out[mid + 3], 128, 2);
+    CHECK_NEAR(out[mid + 0], 100, 10);
+    // Opaque pixel (x = 13, y = 8) -> unchanged.
+    const size_t solid = (8 * w + 13) * 4;
+    CHECK(out[solid + 3] == 255);
+    CHECK_NEAR(out[solid + 0], 200, 10);
+}

@@ -666,7 +666,11 @@ bool CityCapturer::Tick_()
             return false;
         }
         // A step that only waits (models, a screen shake, the store) gives the game its tick.
-        if (testTile_ || (framesDrawn_ == frames && phase_ == before) || MsSince(start) >= kTickBudgetMs) {
+        // Also yield after a zoom/rotation change (LevelBegin -> LevelWait) and once its models
+        // finish loading (LevelWait -> Block), so the game's main loop processes the model
+        // loader and view updates before the first block of the level is drawn.
+        if (testTile_ || (framesDrawn_ == frames && phase_ == before) || phase_ == Phase::LevelWait ||
+            (before == Phase::LevelWait && phase_ == Phase::Block) || MsSince(start) >= kTickBudgetMs) {
             return true;
         }
     }
@@ -1237,19 +1241,39 @@ bool CityCapturer::StepBlock_()
     }
     // Pass 2 goes to blockB_ first: only its edge tiles go on to blockA_.
     std::vector<uint8_t>& pass = pass_ == 0 ? blockA_ : blockB_;
-    if (reads_.size() == 1) {
+    int subX = 0, subY = 0, subW = read.w, subH = read.h;
+    if (partial_ && pass_ != 0 && reads_.size() == 1) {
+        // Partial passes only modify TwoPass tiles: read back just their bounding box.
+        int x0 = read.w, y0 = read.h, x1 = 0, y1 = 0;
+        for (int i = 0; i < block_.count; ++i) {
+            if (tileKinds_[i] == TileKind::TwoPass) {
+                const CaptureMath::BlockTile& tile = block_.tiles[i];
+                x0 = std::min(x0, tile.x);
+                y0 = std::min(y0, tile.y);
+                x1 = std::max(x1, tile.x + tileSize_);
+                y1 = std::max(y1, tile.y + tileSize_);
+            }
+        }
+        if (x0 < x1 && y0 < y1) {
+            subX = x0;
+            subY = y0;
+            subW = x1 - x0;
+            subH = y1 - y0;
+        }
+    }
+    if (reads_.size() == 1 && subW == read.w && subH == read.h) {
         // The read is the whole block: straight into the block buffer.
         if (!ctx_.snapshotReader->Read(screenX, screenY, read.w, read.h, pass)) {
             return Fail_("The screen could not be read back: " + ctx_.snapshotReader->LastError());
         }
     }
     else {
-        if (!ctx_.snapshotReader->Read(screenX, screenY, read.w, read.h, readBuffer_)) {
+        if (!ctx_.snapshotReader->Read(screenX + subX, screenY + subY, subW, subH, readBuffer_)) {
             return Fail_("The screen could not be read back: " + ctx_.snapshotReader->LastError());
         }
         const int blockW = block_.w * tileSize_;
         pass.resize(static_cast<size_t>(blockW) * block_.h * tileSize_ * 4);
-        CaptureMath::BlitRgba(readBuffer_.data(), read.w, read.h, pass.data(), blockW, read.x, read.y);
+        CaptureMath::BlitRgba(readBuffer_.data(), subW, subH, pass.data(), blockW, read.x + subX, read.y + subY);
     }
     timing_.readMs += MsSince(readStart);
     shakeTicks_ = 0;
@@ -1264,13 +1288,14 @@ bool CityCapturer::BlockRead_()
 {
     const int blockW = block_.w * tileSize_;
     if (pass_ == 0) {
-        const size_t pixels = static_cast<size_t>(tileSize_) * tileSize_;
         int edgeTiles = 0;
         for (int i = 0; i < block_.count; ++i) {
             const CaptureMath::BlockTile& tile = block_.tiles[i];
-            const size_t keys =
-                CaptureMath::CountKeyPixelsIn(blockA_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_, keyA_);
-            tileKinds_[i] = keys == pixels ? TileKind::Empty : keys == 0 ? TileKind::Opaque : TileKind::TwoPass;
+            const CaptureMath::KeyMix mix =
+                CaptureMath::ClassifyKeyPixelsIn(blockA_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_, keyA_);
+            tileKinds_[i] = mix == CaptureMath::KeyMix::All    ? TileKind::Empty
+                            : mix == CaptureMath::KeyMix::None ? TileKind::Opaque
+                                                               : TileKind::TwoPass;
             edgeTiles += tileKinds_[i] == TileKind::TwoPass ? 1 : 0;
         }
         if (edgeTiles > 0) {
@@ -1313,8 +1338,8 @@ bool CityCapturer::BlockRead_()
             for (int i = 0; i < block_.count; ++i) {
                 const CaptureMath::BlockTile& tile = block_.tiles[i];
                 if (tileKinds_[i] == TileKind::TwoPass &&
-                    CaptureMath::CountKeyPixelsIn(blockB_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_,
-                                                  keyB_) == 0) {
+                    !CaptureMath::HasAnyKeyPixelIn(blockB_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_,
+                                                   keyB_)) {
                     if (!partialOffLogged_) {
                         partialOffLogged_ = true;
                         LOG_INFO("Capture: a partial redraw kept the first key color at tile ({}, {}). Whole "
@@ -1358,7 +1383,8 @@ bool CityCapturer::StepWaitStore_()
         }
         if (outgoing_.size() != pixels * 4) {
             // A refused write leaves outgoing_ intact, so this runs once per tile.
-            outgoing_.resize(pixels * 4);
+            outgoing_ = ctx_.tileStore ? ctx_.tileStore->AcquireWriteBuffer(pixels * 4)
+                                       : std::vector<uint8_t>(pixels * 4);
             CaptureMath::CropRgba(blockA_.data(), blockW, tile.x, tile.y, tileSize_, tileSize_, outgoing_.data());
             if (kind == TileKind::TwoPass) {
                 ++tilesTwoPass_;
@@ -1388,7 +1414,8 @@ bool CityCapturer::StepWaitStore_()
         outgoingKey_.ty = tile.ty;
         outgoingKey_.transport = level.transport;
         lastStoreTry_ = Clock::now();
-        if (!ctx_.tileStore->QueueWrite(outgoingKey_, std::move(outgoing_), tileSize_, tileSize_)) {
+        if (!ctx_.tileStore->QueueWrite(outgoingKey_, std::move(outgoing_), tileSize_, tileSize_,
+                                        kind == TileKind::Opaque)) {
             if (!waiting_) {
                 waiting_ = true;
                 waitStart_ = Clock::now();
@@ -1488,7 +1515,10 @@ void CityCapturer::SampleEdges_(CityRenderMeta::Edges& edges) const
 bool CityCapturer::WriteMeta_(const bool final)
 {
     // Tiles first, then meta.json: a meta.json on disk means the tiles it names are there.
-    ctx_.tileStore->Flush();
+    // Intermediate level transitions queue the write in order instead of stalling on Flush().
+    if (final) {
+        ctx_.tileStore->Flush();
+    }
 
     CityRenderMeta meta;
     meta.cellX = cellX_;
@@ -1547,7 +1577,9 @@ bool CityCapturer::WriteMeta_(const bool final)
         return true;  // the first render of this city, nothing on disk to describe yet
     }
     // Else the times stay 0: a first render that is not complete counts as out of date.
-    if (!ctx_.tileStore->WriteMeta(cityKey_, meta)) {
+    const bool wrote = final ? ctx_.tileStore->WriteMeta(cityKey_, meta)
+                             : ctx_.tileStore->QueueWriteMeta(cityKey_, meta);
+    if (!wrote) {
         return false;
     }
     for (const CityRenderMeta::Level& level : higher) {

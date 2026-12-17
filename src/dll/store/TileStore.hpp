@@ -155,6 +155,8 @@ public:
     // capture block (up to 32 tiles, CaptureMath::kMaxBlockPixels) and two more, so
     // the capture does not wait on every block. 1 MB per 512 px tile.
     static constexpr size_t kQueueCapacity = 96;
+    // Recycled RGBA buffers kept between tile writes (16 MB for 512 px tiles).
+    static constexpr size_t kBufferPoolCapacity = 16;
     static constexpr const char* kFolderName = "RegionRenders";
 
     TileStore() = default;
@@ -198,14 +200,25 @@ public:
     // Cached directory index, no disk hit and no allocation per call once a city is indexed.
     // The first call for a city that the background scan has not reached yet scans that city.
     [[nodiscard]] bool HasTile(const TileKey& key) const;
+    // Fills out (tilesX * tilesY bytes, row-major) with 1 where the tile exists in the index,
+    // under a single shared lock.
+    void TilePresence(const std::string& cityKey, int rotation, int zoom, int tilesX, int tilesY,
+                      std::vector<uint8_t>& out, bool transport = false) const;
     // Reads the encoded WebP bytes of a tile for WebpCodec::DecodeInto. False when absent.
     // Reuses the capacity of bytes.
     [[nodiscard]] bool ReadTile(const TileKey& key, std::vector<uint8_t>& bytes) const;
+    // Takes a recycled RGBA buffer from the pool (or allocates one) sized to `bytes`.
+    // Pass it into QueueWrite; workers return it to the pool after encoding.
+    [[nodiscard]] std::vector<uint8_t> AcquireWriteBuffer(size_t bytes);
     // Encodes and writes on the encode worker. Never blocks. Returns false when the queue is
     // full, the store has no region directory, or rgba is not w * h * 4 bytes.
-    bool QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, int w, int h);
+    // opaque: caller guarantees all alpha bytes are 255.
+    bool QueueWrite(const TileKey& key, std::vector<uint8_t>&& rgba, int w, int h, bool opaque = false);
     // Writes meta.json atomically (temporary file, then rename).
     bool WriteMeta(const std::string& cityKey, const CityRenderMeta& meta);
+    // Queues a meta.json write on the worker in queue order (after prior tile writes, before
+    // later deletes and writes) without blocking the caller.
+    bool QueueWriteMeta(const std::string& cityKey, const CityRenderMeta& meta);
     // Blocks until every queued job is done. Capture end only.
     void Flush();
     [[nodiscard]] std::filesystem::path TilePath(const TileKey& key) const;
@@ -245,12 +258,14 @@ public:
 private:
     struct Job
     {
-        enum class Type : uint8_t { Write, DeleteCity, DeleteLevel, Scan };
+        enum class Type : uint8_t { Write, WriteMeta, DeleteCity, DeleteLevel, Scan };
         Type type = Type::Write;
         TileKey key;          // Write, DeleteLevel (city, rotation, zoom and layer)
-        std::string cityKey;  // DeleteCity
+        std::string cityKey;  // DeleteCity, WriteMeta
+        CityRenderMeta meta;  // WriteMeta
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
+        bool opaque = false;
     };
 
     struct CityIndex
@@ -281,6 +296,7 @@ private:
     mutable std::unordered_map<std::string, CityIndex> index_;
     mutable std::unordered_map<std::string, std::optional<CityRenderMeta>> metaCache_;
     mutable std::unordered_set<std::string> warnedMeta_;
+    std::unordered_set<std::wstring> createdDirs_;
     std::atomic<bool> scanDone_{false};
     mutable std::atomic<uint32_t> generation_{0};
 
@@ -289,6 +305,7 @@ private:
     std::condition_variable workCv_;
     std::condition_variable idleCv_;
     std::deque<Job> queue_;
+    std::vector<std::vector<uint8_t>> bufferPool_;
     size_t boundedCount_ = 0;
     int active_ = 0;          // jobs the workers process now
     bool exclusive_ = false;  // a delete or scan runs: no other job may run beside it

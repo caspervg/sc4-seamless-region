@@ -25,8 +25,9 @@
 
 namespace
 {
-    constexpr size_t kMaxRequests = 256;  // more than one 4K screen of tiles
-    constexpr int kDecodeBuffers = 16;    // decoded tiles waiting for upload, 1 MB each
+    constexpr size_t kMaxRequests = 256;          // more than one 4K screen of tiles
+    constexpr size_t kMaxPrefetchRequests = 128;  // prefetches stop here so visible tiles always fit
+    constexpr int kDecodeBuffers = 16;            // decoded tiles waiting for upload, 1 MB each
     // Decode threads (below normal priority). A WebP tile takes a few ms to read and decode; a
     // 4K screen holds 50 to 60 of them.
     constexpr int kMaxWorkers = 3;
@@ -34,38 +35,24 @@ namespace
     constexpr size_t kDefaultTileBytes = 512 * 512 * 4;
     constexpr int kMaxUploadAttempts = 3;
 
-    // Worker thread. rgba keeps its storage between tiles, so decoding allocates nothing in
-    // steady state.
+    // Worker thread. Decodes directly to premultiplied RGBA (bilinear filtering needs premultiplied
+    // colours, or the colours under transparent pixels bleed into edges). rgba keeps its storage
+    // between tiles, so decoding allocates nothing in steady state.
     bool DecodeTile(const std::span<const uint8_t> data, std::vector<uint8_t>& rgba, int& w, int& h)
     {
         if (rgba.size() < kDefaultTileBytes) {
             rgba.resize(kDefaultTileBytes);
         }
-        if (WebpCodec::DecodeInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h)) {
+        if (WebpCodec::DecodePremulInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h)) {
             return true;
         }
-        // DecodeInto sets w and h when the buffer is too small. Grow it once and try again.
+        // DecodePremulInto sets w and h when the buffer is too small. Grow it once and try again.
         if (w <= 0 || h <= 0 || w > kMaxTileEdge || h > kMaxTileEdge ||
             static_cast<size_t>(w) * h * 4 <= rgba.size()) {
             return false;
         }
         rgba.resize(static_cast<size_t>(w) * h * 4);
-        return WebpCodec::DecodeInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h);
-    }
-
-    // Bilinear filtering (zoom 5) needs premultiplied colours, or the colours that the
-    // encoder left under transparent pixels bleed into the edges.
-    void PremultiplyAlpha(uint8_t* rgba, const size_t pixels)
-    {
-        for (uint8_t* p = rgba; p != rgba + pixels * 4; p += 4) {
-            const uint32_t a = p[3];
-            if (a == 255) {
-                continue;
-            }
-            p[0] = static_cast<uint8_t>((p[0] * a + 127) / 255);
-            p[1] = static_cast<uint8_t>((p[1] * a + 127) / 255);
-            p[2] = static_cast<uint8_t>((p[2] * a + 127) / 255);
-        }
+        return WebpCodec::DecodePremulInto(data, rgba.data(), static_cast<int>(rgba.size()), w, h);
     }
 
     bool IsPowerOfTwo(const int v) { return v > 0 && (v & (v - 1)) == 0; }
@@ -91,12 +78,18 @@ struct TileCache::Impl
         int attempts = 0;
     };
 
+    struct PendingEntry
+    {
+        uint64_t stamp = 0;  // pass that asked
+        bool prefetch = false;
+    };
+
     // Game thread only.
     bool initialized = false;
     bool cityActive = false;
     bool pumpQueued = false;
     TileLru<TileTexture> lru;
-    std::unordered_map<TileKey, uint64_t, TileKeyHash, TileKeyEqual> pending;  // key -> pass that asked
+    std::unordered_map<TileKey, PendingEntry, TileKeyHash, TileKeyEqual> pending;
     std::unordered_set<TileKey, TileKeyHash, TileKeyEqual> missing;
     std::function<void(const TileKey&)> onReady;
     uint64_t passStamp = 1;
@@ -240,9 +233,6 @@ void TileCache::WorkerMain_()
             ok = ctx_.tileStore->ReadTile(request.key, fileBytes) &&
                  DecodeTile(std::span<const uint8_t>(fileBytes), rgba, w, h) && w > 0 && h > 0 &&
                  w <= kMaxTileEdge && h <= kMaxTileEdge && rgba.size() >= static_cast<size_t>(w) * h * 4;
-            if (ok) {
-                PremultiplyAlpha(rgba.data(), static_cast<size_t>(w) * h);
-            }
         }
         catch (const std::exception&) {
             ok = false;
@@ -273,7 +263,20 @@ const TileTexture* TileCache::Acquire(const TileKey& key)
         return nullptr;
     }
     ++s.misses;
-    if (s.pending.contains(key)) {
+    if (const auto it = s.pending.find(key); it != s.pending.end()) {
+        if (it->second.prefetch) {
+            // Promote a prefetched tile that scrolled on screen to normal priority.
+            it->second.prefetch = false;
+            it->second.stamp = s.passStamp;
+            std::lock_guard lock(s.mutex);
+            const auto reqIt = std::find_if(s.requests.begin(), s.requests.end(),
+                                            [&](const Impl::Request& r) { return TileKeyEqual{}(r.key, key); });
+            if (reqIt != s.requests.end() && reqIt + 1 != s.requests.end()) {
+                Impl::Request promoted = std::move(*reqIt);
+                s.requests.erase(reqIt);
+                s.requests.push_back(std::move(promoted));
+            }
+        }
         return nullptr;
     }
 
@@ -292,16 +295,49 @@ const TileTexture* TileCache::Acquire(const TileKey& key)
     }
     s.wake.notify_one();
     if (dropped) {
-        s.pending.erase(*dropped);
+        const auto droppedIt = s.pending.find(*dropped);
+        const bool wasPrefetch = droppedIt != s.pending.end() && droppedIt->second.prefetch;
+        if (droppedIt != s.pending.end()) {
+            s.pending.erase(droppedIt);
+        }
         // The backing store keeps its spot empty until that area is drawn again. The renderer
         // redraws it when it is on screen, and that draw asks again.
-        if (s.onReady) {
+        if (!wasPrefetch && s.onReady) {
             s.onReady(*dropped);
         }
     }
-    s.pending.emplace(key, s.passStamp);
+    s.pending.emplace(key, Impl::PendingEntry{s.passStamp, false});
     PumpUploads();
     return nullptr;
+}
+
+void TileCache::Prefetch(const TileKey& key)
+{
+    Impl& s = *impl_;
+    if (!s.initialized || !s.cityActive) {
+        return;
+    }
+    const uint64_t prefetchStamp = s.passStamp > 0 ? s.passStamp - 1 : 0;
+    if (s.lru.Find(key, prefetchStamp) != nullptr || s.missing.contains(key) || s.pending.contains(key)) {
+        return;
+    }
+
+    bool queued = false;
+    {
+        std::lock_guard lock(s.mutex);
+        if (s.requests.size() < kMaxPrefetchRequests) {
+            // Workers pop from the back (LIFO), so inserting at the front ensures visible tiles
+            // queued by Acquire always decode first.
+            s.requests.insert(s.requests.begin(), Impl::Request{key, s.epoch});
+            queued = true;
+        }
+    }
+    if (!queued) {
+        return;
+    }
+    s.wake.notify_one();
+    s.pending.emplace(key, Impl::PendingEntry{s.passStamp, true});
+    PumpUploads();
 }
 
 const TileTexture* TileCache::Peek(const TileKey& key)
@@ -401,7 +437,8 @@ void TileCache::PumpInFrame_()
             s.ReleaseBuffer(d.buffer);  // dropped from the queue in the meantime
             continue;
         }
-        const uint64_t requestStamp = pendingIt->second;
+        const uint64_t requestStamp = pendingIt->second.stamp;
+        const bool isPrefetch = pendingIt->second.prefetch;
 
         if (d.buffer < 0) {
             s.pending.erase(pendingIt);
@@ -433,8 +470,11 @@ void TileCache::PumpInFrame_()
         if (!s.lru.MakeRoom(TextureBytes(d.w, d.h), requestStamp, release)) {
             // Everything drawn since the tile was asked for fills the cache. Drop the tile.
             s.pending.erase(pendingIt);
-            ++s.overBudget;
             s.ReleaseBuffer(d.buffer);
+            if (isPrefetch) {
+                continue;
+            }
+            ++s.overBudget;
             if (requestStamp < s.passStamp && s.onReady) {
                 // Asked for in an older pass (a fast scroll): the renderer redraws its spot and
                 // that draw asks again, protecting less. Asked for in the latest pass: the view
@@ -481,7 +521,10 @@ void TileCache::PumpInFrame_()
             continue;
         }
 
-        s.lru.Insert(d.key, texture, TextureBytes(d.w, d.h), requestStamp);
+        // Prefetched tiles get a stamp just below requestStamp so visible tiles from this pass
+        // can evict them if the budget is tight, while older tiles still go first.
+        const uint64_t insertStamp = isPrefetch && requestStamp > 0 ? requestStamp - 1 : requestStamp;
+        s.lru.Insert(d.key, texture, TextureBytes(d.w, d.h), insertStamp);
         s.pending.erase(pendingIt);
         s.ReleaseBuffer(d.buffer);
         ++s.uploads;

@@ -17,8 +17,9 @@ namespace WebpCodec
     inline constexpr int kMaxDimension = 16383;
 
     // rgba is w * h * 4 bytes, straight (not premultiplied), top row first. quality 0..100
-    // (clamped). Replaces out. Returns false on bad arguments or an encoder error.
-    bool Encode(const uint8_t* rgba, int w, int h, int quality, std::vector<uint8_t>& out);
+    // (clamped). opaque: caller guarantees all alpha bytes are 255, skipping the alpha plane.
+    // Replaces out. Returns false on bad arguments or an encoder error.
+    bool Encode(const uint8_t* rgba, int w, int h, int quality, std::vector<uint8_t>& out, bool opaque = false);
 
     // Reads only the header. False when data is not a WebP image.
     bool GetSize(std::span<const uint8_t> data, int& w, int& h);
@@ -30,4 +31,7 @@ namespace WebpCodec
     // Returns false when data is bad or capacityBytes is smaller than w * h * 4 (w and h then
     // tell the needed size).
     bool DecodeInto(std::span<const uint8_t> data, uint8_t* rgba, int capacityBytes, int& w, int& h);
+
+    // Same as DecodeInto, outputting premultiplied RGBA (libwebp MODE_rgbA) directly.
+    bool DecodePremulInto(std::span<const uint8_t> data, uint8_t* rgba, int capacityBytes, int& w, int& h);
 }
