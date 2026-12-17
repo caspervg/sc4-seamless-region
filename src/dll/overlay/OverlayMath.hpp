@@ -26,9 +26,9 @@ namespace OverlayMath
     // bilinear filtering at a piece edge never reads padding or wraps around.
     inline constexpr int kGutter = 1;
     inline constexpr int kMaxContent = kMaxTexture - 2 * kGutter;
-    // Textures cost twice their size: the driver texture and the copy cIGZImGuiService keeps
-    // for device loss (docs/re-notes/render.md). Images above this are scaled down.
-    inline constexpr size_t kTextureBudgetBytes = size_t{64} * 1024 * 1024;
+    // The textures of the image. Images above this are scaled down. An SC4RenderServices older
+    // than API 6 keeps a copy of every texture: then the cost is twice this.
+    inline constexpr size_t kTextureBudgetBytes = size_t{32} * 1024 * 1024;
     inline constexpr int kCellMetres = 16;
     // Cells per mesh chunk side. 16 x 16 cells is at most 1536 vertices when the overlay covers
     // the whole chunk, under the 2046 vertices the built-in driver takes in one draw.
@@ -80,7 +80,7 @@ namespace OverlayMath
     {
         size_t bytes = 0;
         for (const Piece& p : pieces) {
-            bytes += static_cast<size_t>(p.texW) * p.texH * 4 * 2;
+            bytes += static_cast<size_t>(p.texW) * p.texH * 4;
         }
         return bytes;
     }

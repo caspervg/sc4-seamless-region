@@ -34,8 +34,9 @@ The game is a 32-bit process with a 2 to 4 GB address space and a single game th
 - **Static passes only for tiles.** Neighbor tiles are drawn in the static passes, so the
   game's backing store keeps them. Redraw comes from dirty rectangles, not from drawing
   every frame. The hover tint is the only per-frame neighbor draw.
-- **Bounded memory.** The GPU tile cache has a hard cap from settings (default 512 MB). The
-  decode queue and the encode queue are bounded. Back-pressure, never unbounded growth.
+- **Bounded memory.** The tile cache has a hard cap from settings (default 256 MB), and stops
+  growing when the game has less than 640 MB of address space free. The decode queue and the
+  encode queue are bounded. Back-pressure, never unbounded growth. See "Memory" below.
 - **Bounded main-thread work.** Texture uploads per frame have a budget (default 16 tiles
   or 12 ms, whichever comes first). Capture readback is one block per frame at most: one
   draw and one read of the block of tiles that fits in the game window. Cutting the tiles
@@ -48,6 +49,25 @@ The game is a 32-bit process with a 2 to 4 GB address space and a single game th
 - **No blocking the game thread** on IO, decode or encode. The exception is the batch
   render and the capture, which run while the game is paused behind a progress window,
   and still yield every frame so the window repaints.
+
+### Memory
+
+The large allocations of the plugin, worst case with 512 px tiles. Sizes are from the code,
+not measured, unless the row says so.
+
+| Owner | What | Worst case | Held |
+|---|---|---|---|
+| `render/TileCache` | Tile textures | `TileCacheMB` (256 MB), less below 640 MB free address space. SCD3D11 keeps textures in video memory only (its `cGDriver_Textures.cpp`). The built-in DirectX 7 driver is not checked | While a city is open |
+| `render/TileCache` | Decode buffers | 16 x 1 MB | While a city is open |
+| `capture/CityCapturer` | Block buffers and screen read | 96 MB (`CaptureMath::kMaxBlockPixels`: two block buffers and the driver's read buffer) | During a render |
+| `store/TileStore` | Encode queue and buffer pool | 96 + 16 MB (`kQueueCapacity`, `kBufferPoolCapacity`), plus libwebp memory per encode | During a render. The pool until the next flush |
+| `store/TileStore` | Encode workers | Up to 12 threads, 1 MB of stack address space each | Whole session |
+| `store/TileStore` | Tile index of the region | About 45 bytes per tile file (estimate). Fairview, 29,000 files: about 1.3 MB | While a region is open |
+| `overlay/MapOverlay` | Overlay textures | 32 MB (`OverlayMath::kTextureBudgetBytes`). WIC decodes the source image once | While the image is shown |
+| `export/MapExport` | Export cache, buffers and tile flags | 64 MB (`MapExport::kMemoryCapBytes`) | During an export |
+
+With an SC4RenderServices older than API 6, tile and overlay textures cost twice: the service
+keeps a CPU copy of each one (`CreateTexture`). Both use `CreateTextureNoCopy` when it is there.
 
 ## Source layout
 
@@ -501,7 +521,7 @@ degrees), so only zoom 4 can stand in for zoom 5 (same pitch, exactly 2x).
   rotations. Zooms 1 to 4 together have about 3,100. So a render up to zoom 5 takes and stores
   about 4 times what a render up to zoom 4 does: about 800 MB instead of 200 MB. The key packing
   (16 bits per tile column and row) and the store index cope with that.
-- **Tile cache**: unchanged at `TileCacheMB` (512 MB, 256 tiles of 512 px with the CPU copy). Zoom 5
+- **Tile cache**: unchanged at `TileCacheMB` (256 MB, 256 tiles of 512 px). Zoom 5
   tiles are drawn 1:1, so a screen needs as many of them as of zoom 4 tiles at zoom 4 (at
   1920 x 1080 at most 5 x 4 per level). The cache works per screen, not per city.
 
@@ -512,7 +532,6 @@ code or memory here.
 
 | Gap | Where it hurts | Workaround now | Wanted |
 |---|---|---|---|
-| **Texture CPU copy.** `cIGZImGuiService::CreateTexture` keeps the pixels of every texture (`sourceData`) to make it again after a device loss | Tile cache: one 512 px tile costs 2 MB, not 1 MB, in a 32 bit process. Overlay: 64 MB limit is 32 MB of picture | Both count twice against their limits | A flag "do not keep the pixels", with the generation change as the signal to upload again |
 | **Textures only inside the ImGui frame.** `GetTextureID` makes the driver texture only while `inFrame_` is set | Tile cache and overlay cannot upload in a draw pass or an idle tick | Uploads go through `QueueRender`, one frame later | Driver texture creation from any game thread call |
 | **Non power-of-two padding.** The built-in DirectX driver pads such textures, and only the ImGui renderer knows the padding | Tiles and overlay pieces must be a power of two. The overlay adds its own padding and border | Tiles of another size are refused | The real texture size or the UV scale from the service |
 | **Per-pass vector allocation in DrawService.** `DrawService::OnPassHook` copies the callback list into a new `std::vector` on every pass of every frame | Breaks the "no allocation per frame" rule for every plugin that uses the draw service | None | A reused buffer or a snapshot that is only rebuilt when the list changes |

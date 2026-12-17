@@ -41,7 +41,7 @@ in the panel. The main ones:
 | `RendersFolder` | (empty) | Save the renders in `<folder>\<region folder name>` instead of the region folder, e.g. on another disk or outside OneDrive. `SC4RegionMap --renders <folder>` reads them there |
 | `CaptureTransportLayer` | false | Also render the transport view, for the region map |
 | `RenderOnSave` | false | Render the city again after every save |
-| `TileCacheMB` | 512 | Memory for neighbor tiles |
+| `TileCacheMB` | 256 | Memory for neighbor tiles, 1 MB per tile |
 
 ## Region map
 

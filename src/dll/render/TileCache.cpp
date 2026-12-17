@@ -34,6 +34,9 @@ namespace
     constexpr int kMaxTileEdge = 2048;
     constexpr size_t kDefaultTileBytes = 512 * 512 * 4;
     constexpr int kMaxUploadAttempts = 3;
+    // Address space the cache leaves to the game, for example for the next city load. The same
+    // room the region render wants before it opens a city (kMinFreeMB in RegionBatchRenderer.cpp).
+    constexpr uint64_t kMinFreeBytes = 640ull * 1024 * 1024;
 
     // Worker thread. Decodes directly to premultiplied RGBA (bilinear filtering needs premultiplied
     // colours, or the colours under transparent pixels bleed into edges). rgba keeps its storage
@@ -57,8 +60,11 @@ namespace
 
     bool IsPowerOfTwo(const int v) { return v > 0 && (v & (v - 1)) == 0; }
 
-    // The texture and the copy cIGZImGuiService keeps for device loss.
-    size_t TextureBytes(const int w, const int h) { return static_cast<size_t>(w) * h * 4 * 2; }
+    // The texture, plus the copy that cIGZImGuiService::CreateTexture keeps (before API 6).
+    size_t TextureBytes(const int w, const int h, const bool copied)
+    {
+        return static_cast<size_t>(w) * h * 4 * (copied ? 2 : 1);
+    }
 
     TileCache* sInstance = nullptr;
 }
@@ -88,6 +94,7 @@ struct TileCache::Impl
     bool initialized = false;
     bool cityActive = false;
     bool pumpQueued = false;
+    bool serviceCopies = true;  // SC4RenderServices before API 6 has no CreateTextureNoCopy
     TileLru<TileTexture> lru;
     std::unordered_map<TileKey, PendingEntry, TileKeyHash, TileKeyEqual> pending;
     std::unordered_set<TileKey, TileKeyHash, TileKeyEqual> missing;
@@ -96,7 +103,8 @@ struct TileCache::Impl
     uint32_t deviceGeneration = 0;
     uint32_t settingsRevision = 0;
     uint64_t hits = 0, misses = 0, uploads = 0, evictions = 0, failures = 0, overBudget = 0, queueDrops = 0;
-    bool loggedOverBudget = false, loggedNotPowerOfTwo = false, loggedCreateFailed = false, loggedDecodeFailed = false;
+    bool loggedOverBudget = false, loggedNotPowerOfTwo = false, loggedCreateFailed = false, loggedDecodeFailed = false,
+         loggedLowMemory = false;
 
     // Shared with the workers, guarded by mutex.
     std::mutex mutex;
@@ -144,10 +152,16 @@ bool TileCache::Initialize(const ModuleContext& ctx)
     }
     s.deviceGeneration = ctx_.imgui->GetDeviceGeneration();
     s.settingsRevision = ctx_.settings->Revision();
+    s.serviceCopies = ctx_.imgui->GetApiVersion() < 6;
     s.lru.SetBudget(static_cast<size_t>(ctx_.settings->tileCacheMB) * 1024 * 1024);
     s.initialized = true;
     sInstance = this;
     LOG_INFO("Tile cache: ready, limit {} MB", ctx_.settings->tileCacheMB);
+    if (s.serviceCopies) {
+        LOG_WARN("Tile cache: SC4RenderServices.dll is older than this plugin needs. It keeps a copy of every "
+                 "tile, so each tile takes twice the memory. Install the SC4RenderServices.dll that came with "
+                 "this plugin.");
+    }
     return true;
 }
 
@@ -175,6 +189,10 @@ void TileCache::OnCityShutdown()
     impl_->cityActive = false;
     StopWorker_();
     Clear();
+    // 16 MB that the next city load can use. The workers are stopped, so no buffer is in use.
+    for (std::vector<uint8_t>& buffer : impl_->buffers) {
+        std::vector<uint8_t>().swap(buffer);
+    }
 }
 
 void TileCache::StartWorker_()
@@ -413,6 +431,16 @@ void TileCache::PumpInFrame_()
     }
     CheckDeviceAndSettings_();
 
+    // With less than kMinFreeBytes of address space free, the cache stops growing and new tiles
+    // only replace older ones. Checked once per frame, so the uploads of one frame can pass it.
+    const size_t limit = static_cast<size_t>(ctx_.settings->tileCacheMB) * 1024 * 1024;
+    size_t budget = limit;
+    if (MEMORYSTATUSEX memory{sizeof(memory)}; GlobalMemoryStatusEx(&memory)) {
+        const uint64_t room = memory.ullAvailVirtual > kMinFreeBytes ? memory.ullAvailVirtual - kMinFreeBytes : 0;
+        budget = static_cast<size_t>(std::min<uint64_t>(limit, s.lru.Bytes() + room));
+    }
+    s.lru.SetBudget(budget);
+
     const int maxTiles = std::max(1, ctx_.settings->uploadTilesPerFrame);
     const auto maxTime = std::chrono::milliseconds(std::max(1, ctx_.settings->uploadMsPerFrame));
     const auto start = std::chrono::steady_clock::now();
@@ -467,7 +495,7 @@ void TileCache::PumpInFrame_()
             continue;
         }
 
-        if (!s.lru.MakeRoom(TextureBytes(d.w, d.h), requestStamp, release)) {
+        if (!s.lru.MakeRoom(TextureBytes(d.w, d.h, s.serviceCopies), requestStamp, release)) {
             // Everything drawn since the tile was asked for fills the cache. Drop the tile.
             s.pending.erase(pendingIt);
             s.ReleaseBuffer(d.buffer);
@@ -483,7 +511,15 @@ void TileCache::PumpInFrame_()
                 // budget; the warning below tells the player to raise TileCacheMB.
                 s.onReady(d.key);
             }
-            if (!s.loggedOverBudget) {
+            if (budget < limit) {
+                if (!s.loggedLowMemory) {
+                    s.loggedLowMemory = true;
+                    LOG_WARN("Tile cache: the game has less than {} MB of address space left. Some neighbor tiles "
+                             "are not shown, so that the game keeps room to load cities.",
+                             kMinFreeBytes / (1024 * 1024));
+                }
+            }
+            else if (!s.loggedOverBudget) {
                 s.loggedOverBudget = true;
                 LOG_WARN("Tile cache: the limit of {} MB is too small for this view. Some neighbor tiles are "
                          "not shown. Raise TileCacheMB.",
@@ -496,8 +532,9 @@ void TileCache::PumpInFrame_()
         desc.width = static_cast<uint32_t>(d.w);
         desc.height = static_cast<uint32_t>(d.h);
         desc.pixels = s.buffers[d.buffer].data();
-        TileTexture texture{ctx_.imgui->CreateTexture(desc), d.w, d.h};
-        // This call makes the driver texture: the real upload.
+        TileTexture texture{s.serviceCopies ? ctx_.imgui->CreateTexture(desc) : ctx_.imgui->CreateTextureNoCopy(desc),
+                            d.w, d.h};
+        // After CreateTexture, this call makes the driver texture: the real upload.
         const bool created = texture.texture.id != 0 && ctx_.imgui->GetTextureID(texture.texture) != nullptr;
         if (!created) {
             if (texture.texture.id != 0) {
@@ -524,7 +561,7 @@ void TileCache::PumpInFrame_()
         // Prefetched tiles get a stamp just below requestStamp so visible tiles from this pass
         // can evict them if the budget is tight, while older tiles still go first.
         const uint64_t insertStamp = isPrefetch && requestStamp > 0 ? requestStamp - 1 : requestStamp;
-        s.lru.Insert(d.key, texture, TextureBytes(d.w, d.h), insertStamp);
+        s.lru.Insert(d.key, texture, TextureBytes(d.w, d.h, s.serviceCopies), insertStamp);
         s.pending.erase(pendingIt);
         s.ReleaseBuffer(d.buffer);
         ++s.uploads;
@@ -623,8 +660,8 @@ void TileCache::DrawPanelSection()
     ImGui::Text("Textures: %zu", s.lru.Count());
     ImGui::Text("Memory: %.1f of %.0f MB", static_cast<double>(s.lru.Bytes()) / kMB,
                 static_cast<double>(s.lru.Budget()) / kMB);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Each tile counts twice. SC4RenderServices keeps a copy of every texture.");
+    if (s.serviceCopies && ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Each tile counts twice. This SC4RenderServices keeps a copy of every texture.");
     }
     const uint64_t lookups = s.hits + s.misses;
     ImGui::Text("Hit rate: %.1f %% of %llu lookups", lookups ? 100.0 * static_cast<double>(s.hits) / lookups : 0.0,

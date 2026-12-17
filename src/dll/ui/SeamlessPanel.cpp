@@ -239,7 +239,7 @@ void SeamlessPanel::DrawSettings_()
     ImGui::SeparatorText("Performance");
     changed |= ImGui::SliderInt("Tile memory (MB)", &s->tileCacheMB, Settings::kMinTileCacheMB,
                                 Settings::kMaxTileCacheMB, "%d", ImGuiSliderFlags_AlwaysClamp);
-    HelpMarker("Video memory for neighbor pictures. More memory means less loading while you scroll.");
+    HelpMarker("Memory for neighbor pictures, 1 MB per tile. More memory means less loading while you scroll.");
     changed |= ImGui::SliderInt("Tiles per frame", &s->uploadTilesPerFrame, Settings::kMinUploadTiles,
                                 Settings::kMaxUploadTiles, "%d", ImGuiSliderFlags_AlwaysClamp);
     changed |= ImGui::SliderInt("Upload time per frame (ms)", &s->uploadMsPerFrame, Settings::kMinUploadMs,
